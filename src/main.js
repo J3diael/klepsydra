@@ -14,8 +14,9 @@ const STATUSES = [["todo","To Do"],["doing","In Progress"],["done","Completed"]]
 const PRIOS = [["","None"],["low","Low"],["med","Medium"],["high","High"]];
 const CLOCKS = [["Manila","Asia/Manila"],["Tokyo","Asia/Tokyo"],["London","Europe/London"],["New York","America/New_York"]];
 const VIEWS = [
-  ["dashboard","Dashboard","◧"],["vault","Vault","🔑"],["notes","Notes","✎"],["tasks","Tasks","☑"],
-  ["calendar","Calendar","▦"],["income","Income","₱"],["folders","Folders","▤"],["favorites","Favorites","★"],
+  ["dashboard","Dashboard","◧"],["tasks","Tasks","☑"],["focus","Focus","⏳"],["habits","Habits","◎"],["calendar","Calendar","▦"],
+  ["journal","Journal","✍"],["notes","Notes","✎"],["vault","Vault","🔑"],["income","Income","₱"],["budget","Budget","⚖"],
+  ["subs","Subscriptions","↻"],["folders","Folders","▤"],["favorites","Favorites","★"],
   ["generator","Generator","⚄"],["activity","Activity","↺"],["settings","Settings","⚙"]
 ];
 
@@ -97,8 +98,9 @@ const errText = e => { const s = String(e?.message ?? e); return s === "wrong_se
 /* ================= state ================= */
 const S = { key:false, d:null, view:"dashboard", ui:{} };
 function blankData(name){
-  return {profile:{name:name||"Jediael", created:now()}, settings:{autoLock:5, clipSecs:30, currency:"PHP"},
-    folders:[], logins:[], notes:[], tasks:[], income:[], log:[], meta:{lastBackup:0, updated:now()}};
+  return {profile:{name:name||"Jediael", created:now()}, settings:{autoLock:5, clipSecs:30, currency:"PHP", pomo:25, brk:5},
+    folders:[], logins:[], notes:[], tasks:[], income:[], log:[], meta:{lastBackup:0, updated:now()},
+    habits:[], focus:[], journal:[], expenses:[], budgets:{}, subs:[]};
 }
 function migrate(d){
   const b = blankData(d?.profile?.name);
@@ -133,11 +135,13 @@ async function copy(text, what){
 
 /* ================= auto-lock ================= */
 let lockT, hiddenAt = 0;
-function bump(){ if (!S.key) return; clearTimeout(lockT); const m = S.d.settings.autoLock; if (m) lockT = setTimeout(lock, m*60000); }
+// Auto-lock waits while a focus timer is running, so a Pomodoro is never lost.
+const autoLock = () => (typeof F !== "undefined" && (F.run || now() - F.endedAt < 120000)) ? bump() : lock();
+function bump(){ if (!S.key) return; clearTimeout(lockT); const m = S.d.settings.autoLock; if (m) lockT = setTimeout(autoLock, m*60000); }
 ["pointerdown","keydown","scroll","touchstart"].forEach(e => document.addEventListener(e, bump, {passive:true}));
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) hiddenAt = now();
-  else if (S.key && hiddenAt && S.d.settings.autoLock && now()-hiddenAt > S.d.settings.autoLock*60000) lock();
+  else if (S.key && hiddenAt && S.d.settings.autoLock && now()-hiddenAt > S.d.settings.autoLock*60000) autoLock();
 });
 
 /* ================= gates ================= */
@@ -253,7 +257,7 @@ function go(view, ui){
   renderSide(); render(); window.scrollTo(0,0);
 }
 function render(){
-  const fn = {dashboard:vDashboard, vault:vVault, notes:vNotes, tasks:vTasks, calendar:vCalendar, income:vIncome, folders:vFolders, favorites:vFavorites, generator:vGenerator, activity:vActivity, settings:vSettings}[S.view] || vDashboard;
+  const fn = {dashboard:vDashboard, vault:vVault, notes:vNotes, tasks:vTasks, calendar:vCalendar, income:vIncome, folders:vFolders, favorites:vFavorites, generator:vGenerator, activity:vActivity, settings:vSettings, focus:vFocus, habits:vHabits, journal:vJournal, budget:vBudget, subs:vSubs}[S.view] || vDashboard;
   $("main").replaceChildren(fn());
 }
 function head(title, ...right){ return h("div",{class:"head"}, h("h1",null,title), right); }
@@ -323,6 +327,12 @@ function vDashboard(){
   const upcoming = open.filter(x => x.due && x.due >= t && x.due <= in7).sort((a,b) => a.due.localeCompare(b.due));
   const cur = d.settings.currency, ym = t.slice(0,7);
   const monthInc = d.income.filter(i => i.currency===cur && i.date?.startsWith(ym)).reduce((s,i)=>s+i.amount,0);
+  const monthSpent = d.expenses.filter(x => x.currency===cur && x.date?.startsWith(ym)).reduce((s,x)=>s+x.amount,0);
+  const focusToday = d.focus.filter(f => ymd(new Date(f.at)) === t).reduce((a,f)=>a+f.mins,0);
+  const habitsDone = d.habits.filter(x => x.log[t]).length;
+  const activeSubs = d.subs.filter(s => s.active !== false);
+  const subsMonthly = activeSubs.filter(s => s.currency===cur).reduce((a,s)=>a+perMonth(s),0);
+  const renewals = activeSubs.filter(s => daysUntil(s.next) <= 7).sort((a,b) => a.next.localeCompare(b.next));
   const weak = d.logins.filter(l => l.pw && strength(l.pw).score <= 1).length;
   const reused = reusedSet(), reusedN = d.logins.filter(l => reused.has(l.pw)).length;
   const lb = d.meta.lastBackup, days = lb ? Math.floor((now()-lb)/86400000) : null;
@@ -350,7 +360,11 @@ function vDashboard(){
       stat(d.logins.length,"Saved logins",() => go("vault")),
       stat(d.notes.length,"Notes",() => go("notes")),
       stat(open.length, overdue.length ? `Open tasks · ${overdue.length} overdue` : "Open tasks",() => go("tasks")),
-      stat(money(monthInc,cur),"Income this month",() => go("income"))),
+      stat(money(monthInc,cur),"Income this month",() => go("income")),
+      stat(money(monthSpent,cur),"Spent this month",() => go("budget")),
+      stat(focusToday >= 60 ? `${Math.floor(focusToday/60)}h ${focusToday%60}m` : `${focusToday}m`,"Focus today",() => go("focus")),
+      stat(`${habitsDone}/${d.habits.length}`,"Habits done today",() => go("habits")),
+      stat(money(subsMonthly,cur),"Subscriptions per month",() => go("subs"))),
     h("div",{class:"grid g2"},
       h("div",{class:"card"}, h("h2",null,"Overdue and next 7 days"),
         overdue.length+upcoming.length ? h("ul",{class:"list"}, [...overdue, ...upcoming].slice(0,8).map(taskLine)) : h("p",{class:"muted"},"Nothing due. Nice."),
@@ -361,6 +375,14 @@ function vDashboard(){
       h("div",{class:"card"}, h("h2",null,"Recent logins"),
         d.logins.length ? h("ul",{class:"list"}, [...d.logins].sort((a,b)=>b.updated-a.updated).slice(0,5).map(l => h("li",{class:"li"}, avatar(l.name,l.url||l.name), h("div",{class:"grow"}, h("div",{class:"name"},l.name), h("div",{class:"meta"},l.user||host(l.url))),
           h("button",{class:"btn sm", type:"button", onclick:() => copy(l.pw,"Password")},"Copy password")))) : h("p",{class:"muted"},"No logins yet.")),
+      h("div",{class:"card"}, h("h2",null,"Habits today"),
+        d.habits.length ? h("ul",{class:"list"}, d.habits.map(x => h("li",{class:"li"},
+          h("input",{type:"checkbox", checked:!!x.log[t], "aria-label":x.name, onchange: async () => { await toggleHabit(x,t); render(); }}),
+          h("div",{class:"grow"}, h("div",{class:"name"}, x.name), h("div",{class:"meta"}, `🔥 ${streak(x)} day streak`))))) : h("p",{class:"muted"},"No habits yet."),
+        h("button",{class:"btn sm", type:"button", onclick:() => go("habits")}, d.habits.length ? "Open habits" : "+ Habit")),
+      h("div",{class:"card"}, h("h2",null,"Renewals this week"),
+        renewals.length ? h("ul",{class:"list"}, renewals.map(s => h("li",{class:"li"}, h("div",{class:"grow"}, h("div",{class:"name"}, s.name), h("div",{class:"meta", style: daysUntil(s.next) <= 1 ? "color:var(--danger)" : ""}, dueLabel(s.next))),
+          h("strong",null, money(s.amount,s.currency))))) : h("p",{class:"muted"},"Nothing renews in the next 7 days.")),
       h("div",{class:"card"}, h("h2",null,"World clocks"), clocks))
   );
 }
@@ -560,7 +582,10 @@ function vCalendar(){
   const byDay = {};
   for (const x of S.d.tasks) if (x.due) (byDay[x.due] ??= []).push({type:"task", x});
   for (const i of S.d.income) if (i.date) (byDay[i.date] ??= []).push({type:"inc", i});
-  const evs = ds => (byDay[ds]||[]).map(e => e.type==="task"
+  for (const sb of S.d.subs) if (sb.active !== false && sb.next) (byDay[sb.next] ??= []).push({type:"sub", sb});
+  const evs = ds => (byDay[ds]||[]).map(e => e.type==="sub"
+    ? h("div",{class:"ev", style:"background:transparent;color:var(--p-med);font-weight:600", title:e.sb.name+" renews", onclick:ev => { ev.stopPropagation(); editSub(e.sb); }}, "↻ "+e.sb.name)
+    : e.type==="task"
     ? h("div",{class:"ev"+(e.x.status==="done"?" done":""), title:e.x.title, onclick:ev => { ev.stopPropagation(); editTask(e.x, render); }}, e.x.title)
     : h("div",{class:"ev inc", title:e.i.source, onclick:ev => { ev.stopPropagation(); editIncome(e.i); }}, "+"+money(e.i.amount,e.i.currency)));
   const shift = n => { const d = new Date(c); if (ui.mode==="month") d.setMonth(d.getMonth()+n, 1); else if (ui.mode==="week") d.setDate(d.getDate()+7*n); else d.setFullYear(d.getFullYear()+n); ui.cursor = ymd(d); render(); };
@@ -596,7 +621,7 @@ function vCalendar(){
       h("button",{class:"btn sm", type:"button", onclick:() => { ui.cursor = todayStr(); render(); }},"Today"),
       h("strong",{style:"margin-left:.25rem"}, label), h("span",{class:"spacer"}),
       h("div",{class:"seg", role:"group", "aria-label":"View"}, [["week","Week"],["month","Month"],["year","Year"]].map(([v,l]) => h("button",{type:"button", "aria-pressed":String(ui.mode===v), onclick:() => { ui.mode = v; render(); }}, l)))),
-    body, h("p",{class:"hint"},"Tap a day to add a task due that day. Income shows in green."));
+    body, h("p",{class:"hint"},"Tap a day to add a task due that day. Income shows in green, subscription renewals in orange."));
 }
 
 /* ================= INCOME ================= */
@@ -740,6 +765,321 @@ function vActivity(){
       h("div",{class:"grow"}, h("div",null, h("strong",null, e.mod), " · ", e.act, e.name ? h("span",null," · ", e.name) : null), h("div",{class:"meta"}, fmtTime(e.t))))))) : h("div",{class:"empty"},"No activity yet."));
 }
 
+/* ================= FOCUS (Pomodoro + stopwatch) ================= */
+// Timer state lives outside the vault so it keeps running while you switch screens.
+const F = {mode:"pomo", phase:"work", run:false, end:0, rem:null, start:0, acc:0, task:"", endedAt:0};
+let actx = null;
+function beep(){
+  try {
+    actx = actx || new (window.AudioContext || window.webkitAudioContext)();
+    [0,.35,.7].forEach(t => { const o = actx.createOscillator(), g = actx.createGain(); o.frequency.value = 880; o.connect(g); g.connect(actx.destination);
+      g.gain.setValueAtTime(.2, actx.currentTime+t); g.gain.exponentialRampToValueAtTime(.001, actx.currentTime+t+.3); o.start(actx.currentTime+t); o.stop(actx.currentTime+t+.3); });
+  } catch {}
+}
+const pomoMins = () => (F.phase === "work" ? S.d.settings.pomo : S.d.settings.brk);
+const fLeft = () => F.run ? Math.max(0, F.end - now()) : (F.rem ?? pomoMins()*60000);
+const fElapsed = () => F.acc + (F.run ? now() - F.start : 0);
+function recordFocus(mins){
+  if (!S.d || mins < 1) return;
+  S.d.focus.push({id:uid(), at:now(), mins, task:F.task||""});
+  if (S.d.focus.length > 3000) S.d.focus.splice(0, S.d.focus.length - 3000);
+  const t = S.d.tasks.find(x => x.id === F.task);
+  log("Focus","completed", `${mins} min${t ? " · "+t.title : ""}`);
+  save();
+}
+function tickFocus(){
+  if (!S.d) return;
+  if (F.run && F.mode === "pomo" && now() >= F.end){
+    if (F.phase === "work"){ recordFocus(S.d.settings.pomo); F.phase = "break"; toast(`Focus done. Take a ${S.d.settings.brk} minute break.`); }
+    else { F.phase = "work"; toast("Break over. Ready when you are."); }
+    F.run = false; F.rem = null; F.endedAt = now(); beep(); bump();
+    if (S.view === "focus") render();
+  }
+  const el = document.getElementById("fTime"); if (!el) return;
+  let ms, frac;
+  if (F.mode === "pomo"){ ms = fLeft(); frac = 1 - ms/(pomoMins()*60000); $("fPh").textContent = F.phase==="work" ? (F.run ? "Focusing" : "Ready to focus") : (F.run ? "On a break" : "Break time"); }
+  else { ms = fElapsed(); frac = (ms % 3600000)/3600000; $("fPh").textContent = F.run ? "Counting up" : "Stopwatch"; }
+  const s = Math.round(ms/1000);
+  el.textContent = (s >= 3600 ? Math.floor(s/3600)+":" : "") + pad(Math.floor(s/60)%60) + ":" + pad(s%60);
+  $("fArc").setAttribute("stroke-dashoffset", String(565.5*(1-Math.max(0,Math.min(1,frac)))));
+  $("fGo").textContent = F.run ? "Pause" : "Start";
+}
+setInterval(tickFocus, 500);
+function vFocus(){
+  const d = S.d, t = todayStr();
+  const today = d.focus.filter(f => ymd(new Date(f.at)) === t), mins = today.reduce((a,f)=>a+f.mins,0);
+  const wkStart = ymd(addDays(new Date(), -6)), week = d.focus.filter(f => ymd(new Date(f.at)) >= wkStart).reduce((a,f)=>a+f.mins,0);
+  const all = d.focus.reduce((a,f)=>a+f.mins,0);
+  const hm = m => m >= 60 ? `${Math.floor(m/60)}h ${m%60}m` : `${m}m`;
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns,"svg"); svg.setAttribute("viewBox","0 0 200 200"); svg.setAttribute("aria-hidden","true");
+  for (const [id,stroke] of [["","var(--line)"],["fArc","var(--accent)"]]){
+    const c = document.createElementNS(ns,"circle");
+    Object.entries({cx:100, cy:100, r:90, fill:"none", stroke, "stroke-width":10}).forEach(([k,v]) => c.setAttribute(k,v));
+    if (id){ c.id = id; c.setAttribute("stroke-linecap","round"); c.setAttribute("stroke-dasharray","565.5"); c.setAttribute("stroke-dashoffset","565.5"); c.setAttribute("transform","rotate(-90 100 100)"); }
+    svg.append(c);
+  }
+  const taskSel = h("select",{"aria-label":"Focus on task", style:"width:auto;max-width:100%", onchange:e => F.task = e.target.value},
+    opt("", "Focus on… (optional)", !F.task), d.tasks.filter(x => x.status !== "done").map(x => opt(x.id, x.title, F.task===x.id)));
+  const go = () => {
+    if (F.mode === "pomo"){
+      if (F.run){ F.rem = F.end - now(); F.run = false; }
+      else { F.end = now() + (F.rem ?? pomoMins()*60000); F.rem = null; F.run = true; }
+    } else {
+      if (F.run){ F.acc += now() - F.start; F.run = false; } else { F.start = now(); F.run = true; }
+    }
+    tickFocus();
+  };
+  const stop = () => {
+    if (F.mode === "pomo"){ F.run = false; F.rem = null; F.phase = "work"; }
+    else { const m = Math.floor(fElapsed()/60000); F.run = false; F.acc = 0; if (m >= 1){ recordFocus(m); toast(`Saved ${m} min of focus.`); } else toast("Less than a minute, not saved."); }
+    render();
+  };
+  const skip = () => { F.run = false; F.rem = null; F.phase = F.phase === "work" ? "break" : "work"; render(); };
+  const sel = (vals, cur, onch) => h("select",{style:"width:auto", onchange:e => { onch(+e.target.value); }}, vals.map(v => opt(String(v), v+" min", v===cur)));
+  const node = h("div",null, head("Focus"),
+    h("div",{class:"card", style:"max-width:560px;margin:0 auto;display:flex;flex-direction:column;align-items:center;gap:1rem"},
+      h("div",{class:"seg", role:"group", "aria-label":"Timer mode"}, [["pomo","Pomodoro"],["watch","Stopwatch"]].map(([v,l]) => h("button",{type:"button", "aria-pressed":String(F.mode===v), onclick:() => { if (F.run) return toast("Pause or stop the timer first."); F.mode = v; render(); }}, l))),
+      h("div",{style:"position:relative;width:min(240px,70vw);aspect-ratio:1"}, svg,
+        h("div",{style:"position:absolute;inset:0;display:grid;place-items:center;text-align:center"}, h("div",null, h("div",{id:"fTime", style:"font-size:2.6rem;font-weight:700;font-variant-numeric:tabular-nums"},"25:00"), h("div",{id:"fPh", class:"muted small"})))),
+      taskSel,
+      h("div",{class:"row", style:"justify-content:center"},
+        h("button",{class:"btn primary", id:"fGo", type:"button", onclick:go},"Start"),
+        h("button",{class:"btn", type:"button", onclick:stop}, F.mode==="pomo" ? "Reset" : "Stop & save"),
+        F.mode==="pomo" ? h("button",{class:"btn", type:"button", onclick:skip}, F.phase==="work" ? "Skip to break" : "Skip break") : null),
+      F.mode==="pomo" ? h("div",{class:"row small muted", style:"justify-content:center"}, "Focus", sel([15,20,25,30,45,50,60,90], d.settings.pomo, async v => { d.settings.pomo = v; F.rem = null; await save(); render(); }),
+        "Break", sel([3,5,10,15,20], d.settings.brk, async v => { d.settings.brk = v; F.rem = null; await save(); render(); })) : null),
+    h("div",{class:"grid g4", style:"margin:1rem 0"},
+      h("div",{class:"card stat"}, h("div",{class:"n"}, today.length), h("div",{class:"l"},"Sessions today")),
+      h("div",{class:"card stat"}, h("div",{class:"n"}, hm(mins)), h("div",{class:"l"},"Focus today")),
+      h("div",{class:"card stat"}, h("div",{class:"n"}, hm(week)), h("div",{class:"l"},"Last 7 days")),
+      h("div",{class:"card stat"}, h("div",{class:"n"}, hm(all)), h("div",{class:"l"},"All time"))),
+    today.length ? h("div",{class:"card"}, h("h2",null,"Today's sessions"), h("ul",{class:"list"}, today.slice().reverse().map(f => { const tk = d.tasks.find(x => x.id === f.task);
+      return h("li",{class:"li"}, h("span",{"aria-hidden":"true"},"⏳"), h("div",{class:"grow"}, h("div",{class:"name"}, tk ? tk.title : "Focus"), h("div",{class:"meta"}, new Date(f.at).toLocaleTimeString([], {hour:"numeric", minute:"2-digit"})+" · "+f.mins+" min"))); }))) : null);
+  setTimeout(tickFocus, 0);
+  return node;
+}
+
+/* ================= HABITS ================= */
+function streak(x){ let d = new Date(); if (!x.log[ymd(d)]) d = addDays(d,-1); let n = 0; while (x.log[ymd(d)]){ n++; d = addDays(d,-1); } return n; }
+function bestStreak(x){ const ds = Object.keys(x.log).sort(); let best = 0, cur = 0, prev = null; for (const s of ds){ cur = prev && ymd(addDays(parseYmd(prev),1)) === s ? cur+1 : 1; best = Math.max(best,cur); prev = s; } return best; }
+async function toggleHabit(x, day){ if (x.log[day]) delete x.log[day]; else { x.log[day] = 1; if (day === todayStr()) log("Habits","completed",x.name); } await save(); }
+function vHabits(){
+  const d = S.d, t = todayStr(), days = [...Array(7)].map((_,i) => ymd(addDays(new Date(), i-6)));
+  const inp = h("input",{placeholder:"New habit, e.g. Read 10 pages", "aria-label":"New habit"});
+  const add = async e => { e.preventDefault(); const name = inp.value.trim(); if (!name) return; d.habits.push({id:uid(), name, log:{}, created:now()}); log("Habits","created",name); await save(); render(); };
+  const card = x => h("div",{class:"card"},
+    h("div",{class:"row"},
+      h("button",{class:"btn", type:"button", "aria-pressed":String(!!x.log[t]), "aria-label":"Done today", style:"width:2.8rem;height:2.8rem;padding:0;border-radius:50%;font-size:1.2rem", onclick: async () => { await toggleHabit(x,t); render(); }}, x.log[t] ? "✓" : ""),
+      h("div",{class:"grow"}, h("div",{class:"name"}, x.name), h("div",{class:"meta"}, `🔥 ${streak(x)} day streak · best ${bestStreak(x)} · ${Object.keys(x.log).length} total`)),
+      h("button",{class:"btn sm ghost", type:"button", onclick:() => editHabit(x)},"Edit")),
+    h("div",{class:"row", style:"margin-top:.6rem;gap:.3rem;flex-wrap:nowrap"}, days.map(day => h("button",{type:"button", class:"btn sm", "aria-pressed":String(!!x.log[day]), "aria-label":day, style:"flex:1;min-width:0;flex-direction:column;gap:0;padding:.25rem 0",
+      onclick: async () => { await toggleHabit(x,day); render(); }}, h("span",{class:"small muted"}, parseYmd(day).toLocaleDateString(undefined,{weekday:"narrow"})), h("span",null, x.log[day] ? "●" : "○")))));
+  return h("div",null, head("Habits"),
+    h("form",{class:"toolbar", onsubmit:add}, inp, h("button",{class:"btn primary", type:"submit"},"+ Add habit")),
+    d.habits.length ? h("div",{class:"grid g2"}, d.habits.map(card)) : h("div",{class:"empty"},"No habits yet. Add one small thing you want to do every day."));
+}
+function editHabit(x){
+  openDialog(close => {
+    const name = h("input",{value:x.name, required:true});
+    return h("form",{onsubmit: async e => { e.preventDefault(); if (!name.value.trim()) return; x.name = name.value.trim(); log("Habits","updated",x.name); await save(); close(); render(); }},
+      h("h2",null,"Edit habit"), field("Name", name),
+      h("div",{class:"row", style:"margin-top:1rem"},
+        h("button",{class:"btn danger", type:"button", onclick: async () => { if (!confirm(`Delete "${x.name}" and its whole history?`)) return; S.d.habits = S.d.habits.filter(y => y !== x); log("Habits","deleted",x.name); await save(); close(); render(); }},"Delete"),
+        h("span",{class:"spacer"}), h("button",{class:"btn", type:"button", onclick:close},"Cancel"), h("button",{class:"btn primary", type:"submit"},"Save")));
+  });
+}
+
+/* ================= JOURNAL ================= */
+const MOODS = [["1","😞","Awful"],["2","🙁","Bad"],["3","😐","Okay"],["4","🙂","Good"],["5","😄","Great"]];
+const moodIcon = m => (MOODS.find(x => x[0] === String(m)) || [])[1] || "";
+function vJournal(){
+  const ui = S.ui; ui.q ??= "";
+  const listBox = h("div");
+  const search = h("input",{type:"search", placeholder:"Search entries or #tag", "aria-label":"Search journal", value:ui.q, oninput:e => { ui.q = e.target.value; draw(); }});
+  function draw(){
+    const q = ui.q.trim().toLowerCase();
+    const items = S.d.journal.filter(j => !q || [j.title, j.body, ...(j.tags||[]).map(t=>"#"+t)].some(s => (s||"").toLowerCase().includes(q))).sort((a,b) => b.date.localeCompare(a.date) || b.created-a.created);
+    listBox.replaceChildren(items.length ? h("div",{class:"grid", style:"gap:.5rem"}, items.map(j => h("button",{class:"card clickable", type:"button", style:"text-align:left", onclick:() => editJournal(j)},
+      h("div",{class:"row"}, h("span",{style:"font-size:1.3rem"}, moodIcon(j.mood)), h("div",{class:"grow"}, h("div",{class:"name"}, j.title || parseYmd(j.date).toLocaleDateString(undefined,{weekday:"long", month:"long", day:"numeric"})), h("div",{class:"meta"}, fmtDate(j.date)))),
+      h("div",{class:"meta", style:"margin-top:.3rem;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden"}, j.body), h("div",null, tagChips(j.tags)))))
+      : h("div",{class:"empty"}, S.d.journal.length ? "Nothing matches." : "No entries yet. Write a few lines about today."));
+  }
+  draw();
+  const wroteToday = S.d.journal.some(j => j.date === todayStr());
+  return h("div",null, head("Journal", h("button",{class:"btn primary", type:"button", onclick:() => editJournal(null)}, wroteToday ? "+ New entry" : "+ Write today's entry")),
+    h("div",{class:"toolbar"}, search), listBox);
+}
+function editJournal(j){
+  const isNew = !j; j = j || {date:todayStr(), mood:"", title:"", body:"", tags:[]};
+  openDialog(close => {
+    const date = h("input",{type:"date", value:j.date, required:true});
+    let mood = String(j.mood||"");
+    const moods = h("div",{class:"row", role:"group", "aria-label":"Mood"}, MOODS.map(([v,ic,l]) => h("button",{type:"button", class:"btn sm", title:l, "aria-label":l, "aria-pressed":String(mood===v), style:"font-size:1.2rem",
+      onclick:e => { mood = mood===v ? "" : v; moods.querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", String(b===e.currentTarget && mood===v))); }}, ic)));
+    const title = h("input",{value:j.title, placeholder:"Optional"});
+    const body = h("textarea",{style:"min-height:12rem", placeholder:"How was today? What's on your mind?"}, j.body);
+    const tags = h("input",{value:(j.tags||[]).join(", "), placeholder:"e.g. work, family"});
+    return h("form",{onsubmit: async e => {
+        e.preventDefault(); if (!body.value.trim() && !title.value.trim()) return body.focus();
+        Object.assign(j, {date:date.value, mood, title:title.value.trim(), body:body.value, tags:tagsOf(tags.value), updated:now()});
+        if (isNew){ j.id = uid(); j.created = now(); S.d.journal.push(j); }
+        log("Journal", isNew ? "created" : "updated", fmtDate(j.date)); await save(); close(); render(); toast("Saved");
+      }},
+      h("h2",null, isNew ? "New journal entry" : "Journal entry"),
+      h("div",{class:"grid", style:"grid-template-columns:1fr 1fr;gap:.75rem"}, field("Date", date), field("Title", title)),
+      h("label",null,"Mood"), moods, field("Entry", body), field("Tags", tags, "Separate with commas"),
+      h("div",{class:"row", style:"margin-top:1rem"},
+        !isNew ? h("button",{class:"btn danger", type:"button", onclick: async () => { if (!confirm("Delete this journal entry?")) return; S.d.journal = S.d.journal.filter(x => x !== j); log("Journal","deleted",fmtDate(j.date)); await save(); close(); render(); toast("Deleted"); }},"Delete") : null,
+        h("span",{class:"spacer"}), h("button",{class:"btn", type:"button", onclick:close},"Cancel"), h("button",{class:"btn primary", type:"submit"},"Save")));
+  });
+}
+
+/* ================= BUDGET & EXPENSES ================= */
+const EXP_CATS = ["Food","Transport","Bills","Rent","Shopping","Health","School","Family","Fun","Subscriptions","Other"];
+function monthKey(d){ return ymd(d).slice(0,7); }
+function vBudget(){
+  const ui = S.ui; ui.q ??= ""; ui.month ??= monthKey(new Date());
+  const d = S.d, cur = d.settings.currency, mk = ui.month, md = parseYmd(mk+"-01");
+  const exps = d.expenses.filter(x => x.currency===cur && x.date?.startsWith(mk));
+  const spent = exps.reduce((a,x)=>a+x.amount,0);
+  const inc = d.income.filter(i => i.currency===cur && i.date?.startsWith(mk)).reduce((a,i)=>a+i.amount,0);
+  const byCat = {}; for (const x of exps) byCat[x.category] = (byCat[x.category]||0) + x.amount;
+  const totalBudget = Object.values(d.budgets).reduce((a,v)=>a+(+v||0),0);
+  const cats = [...new Set([...Object.keys(d.budgets).filter(k => d.budgets[k] > 0), ...Object.keys(byCat)])].sort((a,b) => (byCat[b]||0)-(byCat[a]||0));
+  const shiftM = n => { const x = new Date(md); x.setMonth(x.getMonth()+n); ui.month = monthKey(x); render(); };
+  const bar = (used, cap) => { const pct = cap ? Math.min(100, used/cap*100) : 0, over = cap && used > cap;
+    return h("div",{class:"meter", style:"margin-top:.3rem"}, h("i",{style:`width:${cap ? pct : 0}%;background:${over ? "var(--danger)" : pct > 85 ? "var(--p-med)" : "var(--accent)"}`})); };
+  const listBox = h("div");
+  const search = h("input",{type:"search", placeholder:"Search item, category or notes", "aria-label":"Search expenses", value:ui.q, oninput:e => { ui.q = e.target.value; draw(); }});
+  function draw(){
+    const q = ui.q.trim().toLowerCase();
+    const items = d.expenses.filter(x => x.date?.startsWith(mk) && (!q || [x.item,x.category,x.notes].some(s => (s||"").toLowerCase().includes(q)))).sort((a,b) => (b.date||"").localeCompare(a.date||"") || b.created-a.created);
+    listBox.replaceChildren(items.length ? h("div",{class:"card"}, h("ul",{class:"list"}, items.map(x => h("li",{class:"li clickable", onclick:() => editExpense(x)},
+      h("div",{class:"grow"}, h("div",{class:"name"}, x.item), h("div",{class:"meta"}, fmtDate(x.date)+" · "+x.category+(x.notes ? " · "+x.notes.slice(0,50) : ""))),
+      h("strong",{style:"color:var(--danger)"}, "−"+money(x.amount, x.currency)))))) : h("div",{class:"empty"}, "No expenses this month."));
+  }
+  draw();
+  return h("div",null, head("Budget", h("button",{class:"btn", type:"button", onclick:editBudgets},"Set budgets"), h("button",{class:"btn primary", type:"button", onclick:() => editExpense(null)},"+ Add expense")),
+    h("div",{class:"toolbar"},
+      h("button",{class:"btn sm", type:"button", "aria-label":"Previous month", onclick:() => shiftM(-1)},"‹"), h("button",{class:"btn sm", type:"button", "aria-label":"Next month", onclick:() => shiftM(1)},"›"),
+      h("strong",null, md.toLocaleDateString(undefined,{month:"long", year:"numeric"}))),
+    h("div",{class:"grid g4", style:"margin-bottom:1rem"},
+      h("div",{class:"card stat"}, h("div",{class:"n"}, money(spent,cur)), h("div",{class:"l"}, totalBudget ? `Spent of ${money(totalBudget,cur)} budget` : "Spent"), totalBudget ? bar(spent,totalBudget) : null),
+      h("div",{class:"card stat"}, h("div",{class:"n"}, money(inc,cur)), h("div",{class:"l"},"Income")),
+      h("div",{class:"card stat"}, h("div",{class:"n", style:`color:${inc-spent >= 0 ? "var(--ok)" : "var(--danger)"}`}, money(inc-spent,cur)), h("div",{class:"l"},"Left over (income − spent)")),
+      h("div",{class:"card stat"}, h("div",{class:"n"}, money(totalBudget ? Math.max(0,totalBudget-spent) : 0,cur)), h("div",{class:"l"},"Budget left"))),
+    h("div",{class:"card", style:"margin-bottom:1rem"}, h("h2",null,`By category (${cur})`),
+      cats.length ? h("div",{class:"grid", style:"gap:.75rem"}, cats.map(c => { const used = byCat[c]||0, cap = +d.budgets[c]||0;
+        return h("div",null, h("div",{class:"row"}, h("span",{class:"grow"}, c), h("span",{class:"small", style: cap && used > cap ? "color:var(--danger);font-weight:600" : ""}, money(used,cur) + (cap ? " / "+money(cap,cur) : ""))), cap ? bar(used,cap) : null); }))
+      : h("p",{class:"muted"},"Add an expense or set budgets to see this.")),
+    h("div",{class:"toolbar"}, search), listBox);
+}
+function editExpense(x, preset){
+  const isNew = !x; x = x || Object.assign({item:"", amount:0, currency:S.d.settings.currency, category:"Food", date:todayStr(), notes:""}, preset||{});
+  openDialog(close => {
+    const item = h("input",{value:x.item, required:true, placeholder:"e.g. Groceries, Grab, Meralco"});
+    const amount = h("input",{type:"number", step:"0.01", min:"0", inputmode:"decimal", value: isNew && !x.amount ? "" : String(x.amount), required:true});
+    const currency = h("select",null, CURRENCIES.map(c => opt(c,c,x.currency===c)));
+    const cat = h("select",null, EXP_CATS.map(c => opt(c,c,x.category===c)));
+    const date = h("input",{type:"date", value:x.date, required:true});
+    const notes = h("textarea",{style:"min-height:3.5rem"}, x.notes||"");
+    return h("form",{onsubmit: async e => {
+        e.preventDefault(); const amt = parseFloat(amount.value);
+        if (!item.value.trim() || !(amt >= 0) || !date.value) return;
+        Object.assign(x, {item:item.value.trim(), amount:Math.round(amt*100)/100, currency:currency.value, category:cat.value, date:date.value, notes:notes.value, updated:now()});
+        if (isNew){ x.id = uid(); x.created = now(); S.d.expenses.push(x); }
+        log("Budget", isNew ? "created" : "updated", `${x.item} ${money(x.amount,x.currency)}`);
+        await save(); close(); render(); toast("Saved");
+      }},
+      h("h2",null, isNew ? "Add expense" : "Edit expense"),
+      field("What for", item),
+      h("div",{class:"grid", style:"grid-template-columns:2fr 1fr;gap:.75rem"}, field("Amount", amount), field("Currency", currency)),
+      h("div",{class:"grid", style:"grid-template-columns:1fr 1fr;gap:.75rem"}, field("Category", cat), field("Date", date)),
+      field("Notes", notes),
+      h("div",{class:"row", style:"margin-top:1rem"},
+        !isNew ? h("button",{class:"btn danger", type:"button", onclick: async () => { if (!confirm(`Delete "${x.item}"?`)) return; S.d.expenses = S.d.expenses.filter(y => y !== x); log("Budget","deleted",x.item); await save(); close(); render(); toast("Deleted"); }},"Delete") : null,
+        h("span",{class:"spacer"}), h("button",{class:"btn", type:"button", onclick:close},"Cancel"), h("button",{class:"btn primary", type:"submit"},"Save")));
+  });
+}
+function editBudgets(){
+  openDialog(close => {
+    const cur = S.d.settings.currency;
+    const inputs = EXP_CATS.map(c => [c, h("input",{type:"number", min:"0", step:"1", inputmode:"decimal", value: S.d.budgets[c] ? String(S.d.budgets[c]) : "", placeholder:"No limit", "aria-label":c+" budget"})]);
+    return h("form",{onsubmit: async e => {
+        e.preventDefault();
+        for (const [c,inp] of inputs){ const v = parseFloat(inp.value); if (v > 0) S.d.budgets[c] = Math.round(v*100)/100; else delete S.d.budgets[c]; }
+        log("Budget","updated","Monthly budgets"); await save(); close(); render(); toast("Budgets saved");
+      }},
+      h("h2",null,`Monthly budgets (${cur})`), h("p",{class:"small muted", style:"margin-top:0"},"How much you want to spend per month in each category. Leave empty for no limit."),
+      h("div",{class:"grid", style:"grid-template-columns:1fr 1fr;gap:0 .75rem"}, inputs.map(([c,inp]) => field(c, inp))),
+      h("div",{class:"row", style:"margin-top:1rem"}, h("span",{class:"spacer"}), h("button",{class:"btn", type:"button", onclick:close},"Cancel"), h("button",{class:"btn primary", type:"submit"},"Save")));
+  });
+}
+
+/* ================= SUBSCRIPTIONS ================= */
+const CYCLES = [["weekly","Weekly"],["monthly","Monthly"],["quarterly","Every 3 months"],["yearly","Yearly"]];
+const perMonth = s => s.amount * ({weekly:52/12, monthly:1, quarterly:1/3, yearly:1/12}[s.cycle] || 1);
+function nextDate(s){ const d = parseYmd(s.next); if (s.cycle==="weekly") d.setDate(d.getDate()+7); else if (s.cycle==="quarterly") d.setMonth(d.getMonth()+3); else if (s.cycle==="yearly") d.setFullYear(d.getFullYear()+1); else d.setMonth(d.getMonth()+1); return ymd(d); }
+function daysUntil(ds){ return Math.round((parseYmd(ds) - parseYmd(todayStr()))/86400000); }
+function dueLabel(ds){ const n = daysUntil(ds); return n < 0 ? `${-n} day(s) overdue` : n === 0 ? "Renews today" : n === 1 ? "Renews tomorrow" : `Renews in ${n} days · ${fmtDate(ds)}`; }
+async function markPaid(s){
+  S.d.expenses.push({id:uid(), item:s.name, amount:s.amount, currency:s.currency, category:"Subscriptions", date:todayStr(), notes:"Subscription payment", subId:s.id, created:now(), updated:now()});
+  s.next = nextDate(s); while (daysUntil(s.next) < 0) s.next = nextDate(s);
+  log("Subscriptions","completed",`${s.name} paid`); await save(); render(); toast(`Logged as an expense. Next: ${fmtDate(s.next)}`);
+}
+function vSubs(){
+  const d = S.d, cur = d.settings.currency;
+  const active = d.subs.filter(s => s.active !== false).sort((a,b) => a.next.localeCompare(b.next));
+  const paused = d.subs.filter(s => s.active === false);
+  const monthly = active.filter(s => s.currency===cur).reduce((a,s)=>a+perMonth(s),0);
+  const soon = active.filter(s => daysUntil(s.next) <= 7).length;
+  const row = s => { const n = daysUntil(s.next);
+    return h("div",{class:"card item"}, avatar(s.name, s.name),
+      h("div",{class:"grow clickable", onclick:() => editSub(s)}, h("div",{class:"name"}, s.name, s.active===false ? h("span",{class:"chip"},"paused") : null),
+        h("div",{class:"meta", style: s.active!==false && n <= 3 ? "color:var(--danger);font-weight:600" : ""}, s.active===false ? "Paused" : dueLabel(s.next)),
+        h("div",{class:"meta"}, `${money(s.amount,s.currency)} · ${(CYCLES.find(c => c[0]===s.cycle)||[])[1]}`)),
+      s.active!==false ? h("button",{class:"btn sm", type:"button", onclick:() => markPaid(s)},"Mark paid") : null,
+      h("button",{class:"btn sm", type:"button", onclick:() => editSub(s)},"Edit")); };
+  return h("div",null, head("Subscriptions", h("button",{class:"btn primary", type:"button", onclick:() => editSub(null)},"+ Add subscription")),
+    h("div",{class:"grid g4", style:"margin-bottom:1rem"},
+      h("div",{class:"card stat"}, h("div",{class:"n"}, money(monthly,cur)), h("div",{class:"l"},"Per month")),
+      h("div",{class:"card stat"}, h("div",{class:"n"}, money(monthly*12,cur)), h("div",{class:"l"},"Per year")),
+      h("div",{class:"card stat"}, h("div",{class:"n"}, active.length), h("div",{class:"l"},"Active")),
+      h("div",{class:"card stat"}, h("div",{class:"n"}, soon), h("div",{class:"l"},"Renewing within 7 days"))),
+    active.length || paused.length ? h("div",{class:"grid", style:"gap:.5rem"}, active.map(row), paused.map(row))
+      : h("div",{class:"empty"},"No subscriptions yet. Add Netflix, Spotify, your phone plan, cloud storage…"),
+    h("p",{class:"hint"},"Mark paid logs the payment as an expense in Budget and moves the renewal date forward."));
+}
+function editSub(s){
+  const isNew = !s; s = s || {name:"", amount:0, currency:S.d.settings.currency, cycle:"monthly", next:todayStr(), notes:"", active:true};
+  openDialog(close => {
+    const name = h("input",{value:s.name, required:true, placeholder:"e.g. Netflix, Spotify, Globe plan"});
+    const amount = h("input",{type:"number", step:"0.01", min:"0", inputmode:"decimal", value: isNew ? "" : String(s.amount), required:true});
+    const currency = h("select",null, CURRENCIES.map(c => opt(c,c,s.currency===c)));
+    const cycle = h("select",null, CYCLES.map(([v,l]) => opt(v,l,s.cycle===v)));
+    const next = h("input",{type:"date", value:s.next, required:true});
+    const active = h("input",{type:"checkbox", checked:s.active !== false});
+    const notes = h("textarea",{style:"min-height:3.5rem", placeholder:"Account, how to cancel…"}, s.notes||"");
+    return h("form",{onsubmit: async e => {
+        e.preventDefault(); const amt = parseFloat(amount.value);
+        if (!name.value.trim() || !(amt >= 0) || !next.value) return;
+        Object.assign(s, {name:name.value.trim(), amount:Math.round(amt*100)/100, currency:currency.value, cycle:cycle.value, next:next.value, active:active.checked, notes:notes.value, updated:now()});
+        if (isNew){ s.id = uid(); s.created = now(); S.d.subs.push(s); }
+        log("Subscriptions", isNew ? "created" : "updated", s.name); await save(); close(); render(); toast("Saved");
+      }},
+      h("h2",null, isNew ? "Add subscription" : "Edit subscription"),
+      field("Name", name),
+      h("div",{class:"grid", style:"grid-template-columns:2fr 1fr;gap:.75rem"}, field("Amount", amount), field("Currency", currency)),
+      h("div",{class:"grid", style:"grid-template-columns:1fr 1fr;gap:.75rem"}, field("How often", cycle), field("Next renewal", next)),
+      h("label",{class:"row", style:"font-weight:500"}, active, "Active (uncheck to pause)"),
+      field("Notes", notes),
+      h("div",{class:"row", style:"margin-top:1rem"},
+        !isNew ? h("button",{class:"btn danger", type:"button", onclick: async () => { if (!confirm(`Delete "${s.name}"? Past payments stay in Budget.`)) return; S.d.subs = S.d.subs.filter(y => y !== s); log("Subscriptions","deleted",s.name); await save(); close(); render(); toast("Deleted"); }},"Delete") : null,
+        h("span",{class:"spacer"}), h("button",{class:"btn", type:"button", onclick:close},"Cancel"), h("button",{class:"btn primary", type:"submit"},"Save")));
+  });
+}
+
 /* ================= SETTINGS & DATA ================= */
 async function downloadBackup(){
   const path = await saveFileDialog({defaultPath:`klepsydra-backup-${todayStr()}.json`, filters:[{name:"Klepsydra backup", extensions:["json"]}]});
@@ -803,7 +1143,7 @@ function importLegacy(){
             if (jed){
               const key = await importDek(await unwrapKey(rec.pw, pw.value));
               const old = await decryptData(rec, key);
-              for (const col of ["folders","logins","notes","tasks","income"]){
+              for (const col of ["folders","logins","notes","tasks","income","habits","journal","expenses","subs","focus"]){
                 const have = new Set(S.d[col].map(x => x.id));
                 for (const x of old[col] || []) if (!have.has(x.id)) { S.d[col].push(x); added++; }
               }
@@ -863,7 +1203,7 @@ function vSettings(){
         h("p",{class:"small", style:"margin-top:0"},"Erase everything in Klepsydra on this computer and start over. Backup files you saved are not touched."),
         h("button",{class:"btn danger", type:"button", onclick:resetVault},"Reset vault")),
       sec("About",
-        h("div",{class:"brand"}, h("div",{class:"logo"},"K"), h("div",null, h("strong",null,"Klepsydra"), h("div",{class:"small muted"},"Version 0.1.0 · private Life OS"))),
+        h("div",{class:"brand"}, h("div",{class:"logo"},"K"), h("div",null, h("strong",null,"Klepsydra"), h("div",{class:"small muted"},"Version 0.2.0 · private Life OS"))),
         h("p",{class:"small"}, "Everything is encrypted with AES-256-GCM in one SQLite file on this computer. Your master password and recovery code are stretched with Argon2id (64 MB, 3 passes). The app has no internet access, so nothing you type leaves this computer."))));
 }
 function changeMaster(){
