@@ -126,11 +126,12 @@ jobs:
           APK="Klepsydra_${VERSION}_android.apk"
           BASE="https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION"
           EXE_NAME=$(basename "$EXE") EXE_SHA=$(sha256sum "$EXE" | cut -d' ' -f1) APK_SHA=$(sha256sum "$APK" | cut -d' ' -f1) \
-          NOTES="$(git log -1 --pretty=%s)" BASE="$BASE" APK="$APK" node -e '
+          NOTES="$(grep -m1 "^$VERSION:" release-notes.txt | cut -d: -f2- | sed 's/^ *//' || true)" BASE="$BASE" APK="$APK" node -e '
             const e = process.env;
             const m = { version: e.VERSION, notes: e.NOTES, published: new Date().toISOString(),
               windows: { url: `${e.BASE}/${e.EXE_NAME}`, sha256: e.EXE_SHA },
               android: { url: `${e.BASE}/${e.APK}`, sha256: e.APK_SHA } };
             require("fs").writeFileSync("latest.json", JSON.stringify(m, null, 2));'
+          [ -n "$(node -p "require('./latest.json').notes")" ] || echo "::warning::No line for $VERSION in release-notes.txt"
           cat latest.json
           gh release upload "v$VERSION" latest.json --clobber --repo "$GITHUB_REPOSITORY"

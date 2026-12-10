@@ -1,0 +1,3 @@
+# One line per version, shown in the app's "Update available" banner.
+0.7.1: Join another device from Settings without resetting it (your data is merged in), and steadier sync.
+0.7.0: One-click updates on PC and phone, and sync uses your own server address.
