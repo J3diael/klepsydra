@@ -109,7 +109,7 @@ jobs:
           fi
           export PW
           "$BT/zipalign" -p -f 4 "$APK" aligned.apk
-          "$BT/apksigner" sign --ks ks.jks --ks-key-alias klepsydra --ks-pass env:PW --key-pass env:PW --out "Klepsydra_${VERSION}_android.apk" aligned.apk
+          "$BT/apksigner" sign --ks ks.jks --ks-pass env:PW --out "Klepsydra_${VERSION}_android.apk" aligned.apk
           rm -f ks.jks
 
       - name: Add the APK to the release
