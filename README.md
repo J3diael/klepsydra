@@ -1,0 +1,35 @@
+# Klepsydra
+
+A private, offline Life OS for Windows: passwords, notes, tasks, calendar, income, and more, in one encrypted file on your own computer.
+
+## Install
+
+1. Open the **Releases** page of this repository (right side of the main page).
+2. Download `Klepsydra_<version>_x64-setup.exe` and run it.
+3. If Windows shows "Windows protected your PC", click **More info → Run anyway**. The app isn't signed with a paid certificate.
+
+## Where your data lives
+
+One file: `%APPDATA%\com.jediael.klepsydra\klepsydra.db`.
+Everything inside is encrypted with AES-256-GCM. The key comes from your master password via Argon2id (64 MB, 3 passes), and a recovery code can also unlock it.
+The app makes no network requests.
+
+Make backups in **Settings → Save encrypted backup**. Restore them with **Restore a backup**.
+Old HTML Jediael or My Vault backups go in through **Settings → Import from Jediael or My Vault**.
+
+## Build stages
+
+1. Jediael features as a Windows app with the Rust engine (this release)
+2. Pomodoro focus, habits, journal, budget and expenses, subscriptions
+3. 2FA codes and breach check
+4. Klepsydra to-do features (lists, quick add, repeats, priority matrix)
+5. Android app
+
+## For developers
+
+```
+npm ci
+npm run tauri dev      # run locally
+npm run tauri build    # build an installer
+cd src-tauri && cargo test --lib vault
+```

@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Klepsydra</title>
+</head>
+<body>
+
+<!-- ======= Gates ======= -->
+<section id="g-unsupported" class="gate hidden">
+  <div class="card"><h2>Klepsydra couldn't start</h2><p>Something went wrong while opening your vault file.</p></div>
+</section>
+
+<section id="g-create" class="gate hidden">
+  <div class="brand"><div class="logo">K</div><h1>Klepsydra</h1></div>
+  <p class="muted">Your private Life OS. Passwords, notes, tasks and money, encrypted on this computer. Nothing ever leaves it.</p>
+  <form class="card" id="f-create" autocomplete="off">
+    <h2>Set up</h2>
+    <label for="c-name" style="margin-top:0">Your name</label>
+    <input id="c-name" value="Jediael">
+    <label for="c-pw">Master password</label>
+    <input id="c-pw" type="password" autocomplete="new-password" required>
+    <div class="hint">4 or 5 random words, like <span class="mono">mango-ladder-quiet-river-7</span>. At least 12 characters. Write it on paper.</div>
+    <label for="c-pw2">Type it again</label>
+    <input id="c-pw2" type="password" autocomplete="new-password" required>
+    <div class="err" id="c-err" role="alert"></div>
+    <div class="row"><button class="btn primary" type="submit" id="c-btn">Create my vault</button><span class="spacer"></span><button class="btn ghost" type="button" id="c-restore">Restore a backup</button></div>
+  </form>
+</section>
+
+<section id="g-recovery" class="gate hidden">
+  <div class="brand"><div class="logo">K</div><h1>Save your recovery code</h1></div>
+  <div class="card">
+    <p>If you ever forget your master password, this code is the only way back in. Write it on the same paper as your master password, or print it.</p>
+    <div class="code" id="r-code"></div>
+    <div class="row" style="margin-top:.75rem"><button class="btn sm" type="button" id="r-copy">Copy code</button></div>
+    <label class="row" style="font-weight:500;margin-top:1rem"><input type="checkbox" id="r-ok"> I wrote it down somewhere safe</label>
+    <div class="row" style="margin-top:1rem"><button class="btn primary" id="r-done" type="button" disabled>Continue</button></div>
+  </div>
+</section>
+
+<section id="g-unlock" class="gate hidden">
+  <div class="brand"><div class="logo">K</div><h1>Klepsydra</h1></div>
+  <p class="muted" id="u-hello">Locked.</p>
+  <form class="card" id="f-unlock" autocomplete="off">
+    <label for="u-pw" style="margin-top:0">Master password</label>
+    <input id="u-pw" type="password" autocomplete="current-password" required>
+    <div class="err" id="u-err" role="alert"></div>
+    <div class="row"><button class="btn primary" type="submit" id="u-btn">Unlock</button><span class="spacer"></span><button class="btn ghost sm" type="button" id="u-forgot">Forgot it? Use recovery code</button></div>
+  </form>
+  <form class="card hidden" id="f-recover" autocomplete="off" style="margin-top:1rem">
+    <h2>Recover with your code</h2>
+    <label for="rc-code" style="margin-top:0">Recovery code</label>
+    <input id="rc-code" class="mono" placeholder="XXXXX-XXXXX-XXXXX-XXXXX-XXXXX" required>
+    <label for="rc-pw">New master password</label>
+    <input id="rc-pw" type="password" required>
+    <label for="rc-pw2">Type it again</label>
+    <input id="rc-pw2" type="password" required>
+    <div class="err" id="rc-err" role="alert"></div>
+    <div class="row"><button class="btn primary" type="submit" id="rc-btn">Set new password and unlock</button><button class="btn ghost" type="button" id="rc-cancel">Cancel</button></div>
+  </form>
+</section>
+
+<!-- ======= App ======= -->
+<div class="app hidden" id="app">
+  <nav class="side" id="side" aria-label="Sections"></nav>
+  <main class="main" id="main"></main>
+</div>
+
+<dialog id="dlg"></dialog>
+<input type="file" id="file-in" class="hidden">
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script type="module" src="/src/main.js"></script>
+</body>
+</html>

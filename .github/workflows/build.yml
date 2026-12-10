@@ -1,0 +1,50 @@
+name: Build Windows installer
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install frontend packages
+        run: npm ci
+
+      - name: Test the encrypted vault engine
+        working-directory: src-tauri
+        run: cargo test --lib --release vault
+
+      - name: Build installer and publish release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: v__VERSION__
+          releaseName: Klepsydra v__VERSION__
+          releaseBody: |
+            Download the file ending in **x64-setup.exe** below and run it.
+            Windows may say "Windows protected your PC" the first time. Click **More info**, then **Run anyway**.
+          releaseDraft: false
+          prerelease: false
