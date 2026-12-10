@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open as openFileDialog, save as saveFileDialog } from "@tauri-apps/plugin-dialog";
+import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
 import "./style.css";
 
 (() => {
@@ -100,7 +101,8 @@ const S = { key:false, d:null, view:"dashboard", ui:{} };
 function blankData(name){
   return {profile:{name:name||"Jediael", created:now()}, settings:{autoLock:5, clipSecs:30, currency:"PHP", pomo:25, brk:5},
     folders:[], logins:[], notes:[], tasks:[], income:[], log:[], meta:{lastBackup:0, updated:now()},
-    habits:[], focus:[], journal:[], expenses:[], budgets:{}, subs:[]};
+    habits:[], focus:[], journal:[], expenses:[], budgets:{}, subs:[],
+    lists:[{id:uid(), name:"Personal", color:FOLDER_COLORS[0]}, {id:uid(), name:"Work", color:FOLDER_COLORS[1]}]};
 }
 function migrate(d){
   const b = blankData(d?.profile?.name);
@@ -532,55 +534,294 @@ function vNotes(){
   return h("div",null, head("Notes", h("button",{class:"btn primary", type:"button", onclick:newNote},"+ New note")), wrap);
 }
 
-/* ================= TASKS ================= */
+/* ================= TASKS (merged with the Klepsydra to-do app) ================= */
 const prioDot = p => p ? h("span",{class:"pdot", style:`background:var(--p-${p})`, title:`${({high:"High",med:"Medium",low:"Low"})[p]} priority`}) : null;
+const REP = {"":"Never", daily:"Every day", weekdays:"Every weekday", weekly:"Every week", monthly:"Every month", yearly:"Every year"};
+const WD = ["sun","mon","tue","wed","thu","fri","sat"], MON = ["jan","feb","mar","apr","may","jun","jul","aug","sep","oct","nov","dec"];
+const WDRE = "(monday|mon|tuesday|tues|tue|wednesday|wed|thursday|thurs|thu|friday|fri|saturday|sat|sunday|sun)";
+function nextWd(i){ const d = new Date(); return ymd(addDays(d, (i - d.getDay() + 7) % 7)); }
+function mkDate(mo, day, yr){ const n = new Date(); const y = yr ? (+yr < 100 ? 2000 + +yr : +yr) : n.getFullYear(); let d = new Date(y, mo, day); if (!yr && ymd(d) < todayStr()) d = new Date(y+1, mo, day); return ymd(d); }
+const listById = id => S.d.lists.find(l => l.id === id);
+// "Pay rent tomorrow 3pm !high #home ^Bills every month" → structured task
+function parseQuick(raw){
+  let s = " " + raw + " "; const o = {due:"", time:"", priority:"", tags:[], list:"", newList:"", rep:""};
+  const cut = re => { const m = s.match(re); if (m) s = s.replace(m[0], " "); return m; };
+  let m;
+  if (cut(/\s(every\s?day|daily)(?=\s)/i)) o.rep = "daily";
+  else if (cut(/\severy\s+weekdays?(?=\s)/i)) o.rep = "weekdays";
+  else if ((m = cut(new RegExp("\\severy\\s+"+WDRE+"(?=\\s)","i")))){ o.rep = "weekly"; o.due = nextWd(WD.indexOf(m[1].slice(0,3).toLowerCase())); }
+  else if (cut(/\s(every\s+week|weekly)(?=\s)/i)) o.rep = "weekly";
+  else if (cut(/\s(every\s+month|monthly)(?=\s)/i)) o.rep = "monthly";
+  else if (cut(/\s(every\s+year|yearly)(?=\s)/i)) o.rep = "yearly";
+  if ((m = cut(/\s!(high|h|medium|med|m|low|l|1|2|3)(?=\s)/i))) o.priority = {high:"high",h:"high","1":"high",medium:"med",med:"med",m:"med","2":"med",low:"low",l:"low","3":"low"}[m[1].toLowerCase()];
+  while ((m = cut(/\s#([^\s#]+)(?=\s)/))) if (!o.tags.includes(m[1])) o.tags.push(m[1]);
+  if ((m = cut(/\s\^([^\s]+)(?=\s)/))){ const L = S.d.lists.find(l => l.name.toLowerCase().replace(/\s+/g,"") === m[1].toLowerCase()); if (L) o.list = L.id; else o.newList = m[1]; }
+  if ((m = cut(/\s(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s?(am|pm)(?=\s)/i))){ const hh = (+m[1]) % 12 + (m[3].toLowerCase()==="pm" ? 12 : 0); o.time = pad(hh)+":"+(m[2]||"00"); }
+  else if ((m = cut(/\s(?:at\s+)?([01]?\d|2[0-3]):([0-5]\d)(?=\s)/))) o.time = pad(+m[1])+":"+m[2];
+  else if (cut(/\s(at\s+)?noon(?=\s)/i)) o.time = "12:00";
+  if (cut(/\stonight(?=\s)/i)){ o.due = todayStr(); o.time = o.time || "20:00"; }
+  if (cut(/\s(today|tod)(?=\s)/i)) o.due = todayStr();
+  else if (cut(/\s(tomorrow|tmr|tmrw|tom)(?=\s)/i)) o.due = ymd(addDays(new Date(),1));
+  else if (cut(/\snext\s+week(?=\s)/i)) o.due = ymd(addDays(new Date(),7));
+  else if ((m = cut(/\sin\s+(\d+)\s+(days?|weeks?)(?=\s)/i))) o.due = ymd(addDays(new Date(), +m[1]*(m[2][0].toLowerCase()==="w" ? 7 : 1)));
+  else if ((m = cut(new RegExp("\\s(?:on\\s+|next\\s+)?"+WDRE+"(?=\\s)","i")))) o.due = nextWd(WD.indexOf(m[1].slice(0,3).toLowerCase()));
+  else if ((m = cut(/\s(?:on\s+)?(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?(?=\s)/))) o.due = mkDate(+m[1]-1, +m[2], m[3]);
+  else if ((m = cut(new RegExp("\\s(?:on\\s+)?("+MON.join("|")+")[a-z]*\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?(?=\\s)","i")))) o.due = mkDate(MON.indexOf(m[1].toLowerCase()), +m[2]);
+  else if ((m = cut(new RegExp("\\s(?:on\\s+)?(\\d{1,2})(?:st|nd|rd|th)?\\s+("+MON.join("|")+")[a-z]*(?=\\s)","i")))) o.due = mkDate(MON.indexOf(m[2].toLowerCase()), +m[1]);
+  if (o.time && !o.due){ const n = new Date(), [hh,mi] = o.time.split(":").map(Number); o.due = (hh*60+mi <= n.getHours()*60+n.getMinutes()) ? ymd(addDays(n,1)) : todayStr(); }
+  if (o.rep && !o.due) o.due = todayStr();
+  o.title = s.trim().replace(/\s+/g," ");
+  return o;
+}
+function nextDue(d, rep){
+  let x = parseYmd(d); const day = x.getDate();
+  const step = () => {
+    if (rep === "daily") x = addDays(x,1);
+    else if (rep === "weekdays"){ do x = addDays(x,1); while (x.getDay() === 0 || x.getDay() === 6); }
+    else if (rep === "weekly") x = addDays(x,7);
+    else if (rep === "monthly"){ x = new Date(x.getFullYear(), x.getMonth()+1, 1); x.setDate(Math.min(day, new Date(x.getFullYear(), x.getMonth()+1, 0).getDate())); }
+    else if (rep === "yearly") x = new Date(x.getFullYear()+1, x.getMonth(), x.getDate());
+  };
+  step(); while (ymd(x) < todayStr()) step();
+  return ymd(x);
+}
+function dueText(due, time){
+  if (!due) return time || "";
+  const t = todayStr(), tm = ymd(addDays(new Date(),1)), yd = ymd(addDays(new Date(),-1));
+  const day = due === t ? "Today" : due === tm ? "Tomorrow" : due === yd ? "Yesterday" : fmtDate(due);
+  return time ? `${day} ${new Date("2000-01-01T"+time).toLocaleTimeString([], {hour:"numeric", minute:"2-digit"})}` : day;
+}
+function setStatus(x, st){
+  if (x.status === st) return;
+  if (st === "done" && x.rep && x.due){
+    // Keep a completed copy for history, then roll the repeating task forward.
+    S.d.tasks.push(Object.assign(JSON.parse(JSON.stringify(x)), {id:uid(), status:"done", doneAt:now(), rep:"", updated:now()}));
+    x.due = nextDue(x.due, x.rep); x.status = "todo"; x.doneAt = null; (x.subs||[]).forEach(s => s.done = false); x.updated = now();
+    log("Tasks","completed",x.title); toast(`Done. Next one: ${dueText(x.due, x.time)}`);
+    return;
+  }
+  x.status = st; x.doneAt = st==="done" ? now() : null; x.updated = now();
+  log("Tasks", st==="done" ? "completed" : "moved", x.title);
+}
+function inView(x, v){
+  const t = todayStr();
+  if (v === "done") return x.status === "done";
+  if (x.status === "done") return false;
+  if (v === "today") return !!x.due && x.due <= t;
+  if (v === "tomorrow") return x.due === ymd(addDays(new Date(),1));
+  if (v === "week") return !!x.due && x.due <= ymd(addDays(new Date(),7));
+  if (v === "inbox") return !x.list;
+  if (v.startsWith("list:")) return x.list === v.slice(5);
+  if (v.startsWith("tag:")) return (x.tags||[]).includes(v.slice(4));
+  return true; // all
+}
+const PRANK = {high:0, med:1, low:2, "":3};
+const byDue = (a,b) => ((a.due||"9999")+(a.time||"99")).localeCompare((b.due||"9999")+(b.time||"99")) || PRANK[a.priority||""]-PRANK[b.priority||""] || (a.created||0)-(b.created||0);
+function viewLabel(v){
+  return ({today:"Today", tomorrow:"Tomorrow", week:"Next 7 days", inbox:"Inbox", all:"All", done:"Completed"})[v]
+    || (v.startsWith("list:") ? (listById(v.slice(5))?.name || "List") : v.startsWith("tag:") ? "#"+v.slice(4) : "Tasks");
+}
+function taskRow(x, after){
+  const t = todayStr(), done = x.status === "done", list = listById(x.list), subs = x.subs || [];
+  return h("div",{class:"task"+(done ? " done" : ""), onclick:() => editTask(x, after)},
+    h("div",{class:"row", style:"flex-wrap:nowrap;align-items:flex-start"},
+      h("input",{type:"checkbox", checked:done, "aria-label":"Mark complete", style:"margin-top:.2rem", onclick:e => e.stopPropagation(), onchange: async e => { setStatus(x, e.target.checked ? "done" : "todo"); await save(); after(); }}),
+      h("div",{class:"grow"}, h("div",{class:"t"}, prioDot(x.priority), x.title),
+        x.desc ? h("div",{class:"meta", style:"white-space:nowrap;overflow:hidden;text-overflow:ellipsis"}, x.desc) : null,
+        h("div",{class:"row", style:"gap:.35rem;margin-top:.15rem"},
+          x.due || x.time ? h("span",{class:"due"+(!done && x.due && x.due < t ? " over" : "")}, dueText(x.due, x.time)) : null,
+          x.rep ? h("span",{class:"due", title:REP[x.rep]}, "↻ "+REP[x.rep]) : null,
+          subs.length ? h("span",{class:"due"}, `☑ ${subs.filter(s=>s.done).length}/${subs.length}`) : null,
+          list ? h("span",{class:"chip"}, h("span",{class:"pdot", style:`background:${list.color}`}), list.name) : null,
+          tagChips(x.tags))),
+      !done && x.status === "todo" && S.ui.layout === "board" ? h("button",{class:"btn sm ghost", type:"button", title:"Start", "aria-label":"Move to In Progress", onclick: async e => { e.stopPropagation(); setStatus(x,"doing"); await save(); after(); }},"→") : null));
+}
 function vTasks(){
-  const ui = S.ui; ui.q ??= "";
-  const board = h("div",{class:"board"}), t = todayStr();
+  const ui = S.ui; ui.q ??= ""; ui.view ??= "today"; ui.layout ??= (lsGet("klepsydra.taskLayout") || "list");
+  const d = S.d, body = h("div");
+  const count = v => d.tasks.filter(x => inView(x, v)).length;
+  const viewBtn = (v, label, dot) => h("button",{type:"button", class:"btn sm", "aria-pressed":String(ui.view===v), onclick:() => { ui.view = v; render(); }},
+    dot ? h("span",{class:"pdot", style:`background:${dot}`}) : null, label, (() => { const n = v==="done" ? 0 : count(v); return n ? h("span",{class:"muted small"}, n) : null; })());
+  const tags = [...new Set(d.tasks.filter(x => x.status !== "done").flatMap(x => x.tags||[]))].sort();
+  // quick add
+  const qa = h("input",{placeholder:`Add a task to ${viewLabel(ui.view)}: e.g. "Pay rent tomorrow 3pm !high #home"`, "aria-label":"Quick add task"});
+  const chipsRow = h("div",{class:"row", style:"gap:.35rem;min-height:1.4rem;margin-top:.35rem"});
+  const preview = () => {
+    const o = parseQuick(qa.value); const c = [];
+    if (qa.value.trim()){
+      if (o.due || o.time) c.push(dueText(o.due, o.time)); if (o.rep) c.push("↻ "+REP[o.rep]);
+      if (o.priority) c.push("⚑ "+({high:"High",med:"Medium",low:"Low"})[o.priority]); o.tags.forEach(g => c.push("#"+g));
+      if (o.list) c.push("▤ "+listById(o.list).name); if (o.newList) c.push("New list: "+o.newList);
+    }
+    chipsRow.replaceChildren(...c.map(x => h("span",{class:"chip"}, x)), c.length ? "" : h("span",{class:"hint", style:"margin:0"},"Understands dates, times, !high, #tag, ^List and \"every day\"."));
+  };
+  qa.oninput = preview; preview();
+  const addQuick = async e => {
+    e.preventDefault(); const o = parseQuick(qa.value); if (!o.title) return;
+    if (o.newList){ const L = {id:uid(), name:o.newList, color:FOLDER_COLORS[d.lists.length % FOLDER_COLORS.length]}; d.lists.push(L); o.list = L.id; }
+    if (!o.list && ui.view.startsWith("list:")) o.list = ui.view.slice(5);
+    if (!o.due && ui.view === "today") o.due = todayStr();
+    if (!o.due && ui.view === "tomorrow") o.due = ymd(addDays(new Date(),1));
+    if (ui.view.startsWith("tag:") && !o.tags.includes(ui.view.slice(4))) o.tags.push(ui.view.slice(4));
+    d.tasks.push({id:uid(), title:o.title, desc:"", status:"todo", due:o.due, time:o.time, priority:o.priority, tags:o.tags, list:o.list, rep:o.rep, subs:[], created:now(), updated:now()});
+    log("Tasks","created",o.title); await save(); qa.value = ""; preview(); draw(); renderNavCounts(); toast("Added");
+  };
   const search = h("input",{type:"search", placeholder:"Search tasks or #tag", "aria-label":"Search tasks", value:ui.q, oninput:e => { ui.q = e.target.value; draw(); }});
+  const navBox = h("div",{class:"row", style:"gap:.35rem;margin-bottom:.75rem"});
+  function renderNavCounts(){
+    navBox.replaceChildren(viewBtn("today","Today"), viewBtn("tomorrow","Tomorrow"), viewBtn("week","Next 7 days"), viewBtn("inbox","Inbox"),
+      d.lists.map(l => viewBtn("list:"+l.id, l.name, l.color)),
+      h("button",{class:"btn sm ghost", type:"button", onclick:() => editList(null)},"+ List"),
+      tags.map(g => viewBtn("tag:"+g, "#"+g)), viewBtn("all","All"), viewBtn("done","Completed"));
+  }
+  renderNavCounts();
+  const matches = x => { const q = ui.q.trim().toLowerCase(); return !q || [x.title, x.desc, ...(x.tags||[]).map(s => "#"+s), ...(x.subs||[]).map(s => s.text)].some(s => (s||"").toLowerCase().includes(q)); };
   function draw(){
-    const q = ui.q.trim().toLowerCase(), pr = {high:0, med:1, low:2, "":3};
-    const match = x => !q || [x.title, x.desc, ...(x.tags||[]).map(s => "#"+s)].some(s => (s||"").toLowerCase().includes(q));
-    board.replaceChildren(...STATUSES.map(([st, label]) => {
-      const items = S.d.tasks.filter(x => x.status === st && match(x)).sort((a,b) => st==="done" ? (b.doneAt||0)-(a.doneAt||0) : ((a.due||"9999").localeCompare(b.due||"9999")) || pr[a.priority||""]-pr[b.priority||""]);
-      return h("section",{class:"col", "aria-label":label}, h("h3",null, h("span",null,label), h("span",{class:"muted"}, items.length)),
-        items.map(x => h("div",{class:"task"+(st==="done"?" done":""), onclick:() => editTask(x, draw)},
-          h("div",{class:"row", style:"flex-wrap:nowrap;align-items:flex-start"},
-            h("input",{type:"checkbox", checked: st==="done", "aria-label":"Mark complete", style:"margin-top:.2rem", onclick:e => e.stopPropagation(), onchange: async e => { setStatus(x, e.target.checked ? "done" : "todo"); await save(); draw(); }}),
-            h("div",{class:"grow"}, h("div",{class:"t"}, prioDot(x.priority), x.title), x.desc ? h("div",{class:"meta", style:"white-space:nowrap;overflow:hidden;text-overflow:ellipsis"}, x.desc) : null,
-              h("div",null, x.due ? h("span",{class:"due"+(st!=="done" && x.due<t ? " over":"")}, (st!=="done" && x.due<t ? "Overdue · " : "Due ")+fmtDate(x.due)+" ") : null, tagChips(x.tags))),
-            st !== "done" ? h("button",{class:"btn sm ghost", type:"button", title: st==="todo" ? "Start" : "Complete", "aria-label": st==="todo" ? "Move to In Progress" : "Mark complete",
-              onclick: async e => { e.stopPropagation(); setStatus(x, st==="todo" ? "doing" : "done"); await save(); draw(); }}, "→") : null))),
-        st === "todo" ? h("button",{class:"btn sm ghost", type:"button", onclick:() => editTask(null, draw)},"+ Add task") : null);
-    }));
+    const after = () => { draw(); renderNavCounts(); };
+    if (ui.layout === "board"){
+      const vis = x => matches(x) && (inView(x, ui.view) || (x.status === "done" && inView(Object.assign({}, x, {status:"todo"}), ui.view)));
+      body.replaceChildren(h("div",{class:"board"}, STATUSES.map(([st, label]) => {
+        const items = d.tasks.filter(x => x.status === st && vis(x)).sort(st==="done" ? (a,b) => (b.doneAt||0)-(a.doneAt||0) : byDue).slice(0, st==="done" ? 30 : 500);
+        return h("section",{class:"col", "aria-label":label}, h("h3",null, h("span",null,label), h("span",{class:"muted"}, items.length)), items.map(x => taskRow(x, after)));
+      })));
+    } else if (ui.layout === "matrix"){
+      const soon = ymd(addDays(new Date(),1));
+      const items = d.tasks.filter(x => x.status !== "done" && inView(x, ui.view === "done" ? "all" : ui.view) && matches(x));
+      const quad = (title, hint, f, color) => h("section",{class:"col", "aria-label":title}, h("h3",{style:`color:${color}`}, h("span",null,title), h("span",{class:"muted"}, items.filter(f).length)), h("div",{class:"hint", style:"margin:-.4rem 0 .5rem"}, hint), items.filter(f).sort(byDue).map(x => taskRow(x, after)));
+      const urg = x => !!x.due && x.due <= soon, imp = x => x.priority === "high" || x.priority === "med";
+      body.replaceChildren(h("div",{class:"grid g2"},
+        quad("Do first","Important and due soon", x => imp(x) && urg(x), "var(--p-high)"),
+        quad("Schedule","Important, not urgent", x => imp(x) && !urg(x), "var(--p-low)"),
+        quad("Quick wins","Urgent, less important", x => !imp(x) && urg(x), "var(--p-med)"),
+        quad("Later","Neither", x => !imp(x) && !urg(x), "var(--muted)")));
+    } else {
+      const items = d.tasks.filter(x => inView(x, ui.view) && matches(x));
+      if (ui.view === "done"){
+        items.sort((a,b) => (b.doneAt||0)-(a.doneAt||0));
+        return body.replaceChildren(items.length ? h("div",null, items.slice(0,300).map(x => taskRow(x, after))) : h("div",{class:"empty"},"Nothing completed yet."));
+      }
+      const t = todayStr(), tm = ymd(addDays(new Date(),1)), wk = ymd(addDays(new Date(),7));
+      const groups = [["Overdue", x => x.due && x.due < t], ["Today", x => x.due === t], ["Tomorrow", x => x.due === tm], ["Next 7 days", x => x.due > tm && x.due <= wk], ["Later", x => x.due > wk], ["No date", x => !x.due]];
+      const out = groups.map(([g, f]) => { const xs = items.filter(f).sort(byDue); return xs.length ? h("div",{style:"margin-bottom:1rem"}, h("h3",{class:g==="Overdue" ? "" : "muted", style: g==="Overdue" ? "color:var(--danger)" : ""}, `${g} · ${xs.length}`), xs.map(x => taskRow(x, after))) : null; }).filter(Boolean);
+      const doneToday = d.tasks.filter(x => x.status === "done" && x.doneAt && ymd(new Date(x.doneAt)) === t && inView(Object.assign({}, x, {status:"todo"}), ui.view) && matches(x));
+      body.replaceChildren(out.length ? h("div",null, out) : h("div",{class:"empty"}, ui.view === "today" ? "Nothing due today. Add something above, or enjoy the free time." : "No tasks here."),
+        doneToday.length ? h("details",{style:"margin-top:.5rem"}, h("summary",{class:"muted small", style:"cursor:pointer"}, `Completed today · ${doneToday.length}`), doneToday.map(x => taskRow(x, after))) : null);
+    }
   }
   draw();
-  return h("div",null, head("Tasks", h("button",{class:"btn primary", type:"button", onclick:() => editTask(null, draw)},"+ Add task")), h("div",{class:"toolbar"}, search), board);
+  const curList = ui.view.startsWith("list:") ? listById(ui.view.slice(5)) : null;
+  return h("div",null,
+    head(viewLabel(ui.view),
+      curList ? h("button",{class:"btn sm", type:"button", onclick:() => editList(curList)},"Edit list") : null,
+      h("div",{class:"seg", role:"group", "aria-label":"Layout"}, [["list","List"],["board","Board"],["matrix","Matrix"]].map(([v,l]) => h("button",{type:"button", "aria-pressed":String(ui.layout===v), onclick:() => { ui.layout = v; lsSet("klepsydra.taskLayout", v); render(); }}, l))),
+      h("button",{class:"btn primary", type:"button", onclick:() => editTask(null, () => render(), ui.view.startsWith("list:") ? {list:ui.view.slice(5)} : ui.view === "today" ? {due:todayStr()} : null)},"+ Task")),
+    navBox,
+    h("form",{class:"card", style:"margin-bottom:1rem;padding:.75rem", onsubmit:addQuick}, h("div",{class:"row", style:"flex-wrap:nowrap"}, h("div",{class:"grow"}, qa), h("button",{class:"btn primary", type:"submit"},"Add")), chipsRow),
+    h("div",{class:"toolbar"}, search), body);
 }
-function setStatus(x, st){ if (x.status === st) return; x.status = st; x.doneAt = st==="done" ? now() : null; x.updated = now(); log("Tasks", st==="done" ? "completed" : "moved", x.title); }
+function editList(L){
+  const isNew = !L; L = L || {name:"", color:FOLDER_COLORS[S.d.lists.length % FOLDER_COLORS.length]};
+  openDialog(close => {
+    const name = h("input",{value:L.name, required:true, placeholder:"e.g. School, Freelance, Groceries"});
+    let color = L.color;
+    const sw = h("div",{class:"row"}, FOLDER_COLORS.map(c => h("button",{class:"swatch", type:"button", style:`background:${c}`, "aria-label":"Color "+c, "aria-pressed":String(c===color), onclick:e => { color = c; sw.querySelectorAll(".swatch").forEach(b => b.setAttribute("aria-pressed", String(b===e.currentTarget))); }})));
+    return h("form",{onsubmit: async e => {
+        e.preventDefault(); if (!name.value.trim()) return;
+        Object.assign(L, {name:name.value.trim(), color});
+        if (isNew){ L.id = uid(); S.d.lists.push(L); log("Tasks","created","List "+L.name); S.ui.view = "list:"+L.id; } else log("Tasks","updated","List "+L.name);
+        await save(); close(); render();
+      }},
+      h("h2",null, isNew ? "New list" : "Edit list"), field("Name", name), h("label",null,"Color"), sw,
+      h("div",{class:"row", style:"margin-top:1.25rem"},
+        !isNew ? h("button",{class:"btn danger", type:"button", onclick: async () => {
+          if (!confirm(`Delete the list "${L.name}"? Its tasks move to the Inbox.`)) return;
+          for (const x of S.d.tasks) if (x.list === L.id) x.list = "";
+          S.d.lists = S.d.lists.filter(y => y !== L); log("Tasks","deleted","List "+L.name); S.ui.view = "inbox"; await save(); close(); render(); }},"Delete list") : null,
+        h("span",{class:"spacer"}), h("button",{class:"btn", type:"button", onclick:close},"Cancel"), h("button",{class:"btn primary", type:"submit"},"Save")));
+  });
+}
 function editTask(x, after, preset){
-  const isNew = !x; x = x || Object.assign({title:"", desc:"", status:"todo", due:"", priority:"", tags:[]}, preset||{});
+  const isNew = !x; x = x || Object.assign({title:"", desc:"", status:"todo", due:"", time:"", priority:"", tags:[], list:"", rep:"", subs:[]}, preset||{});
+  const subs = JSON.parse(JSON.stringify(x.subs || []));
   openDialog(close => {
     const title = h("input",{value:x.title, required:true, placeholder:"What needs doing?"});
     const desc = h("textarea",null, x.desc||"");
     const status = h("select",null, STATUSES.map(([v,l]) => opt(v,l,x.status===v)));
     const due = h("input",{type:"date", value:x.due||""});
+    const time = h("input",{type:"time", value:x.time||""});
+    const rep = h("select",null, Object.entries(REP).map(([v,l]) => opt(v,l,(x.rep||"")===v)));
     const prio = h("select",null, PRIOS.map(([v,l]) => opt(v,l,(x.priority||"")===v)));
+    const list = h("select",null, opt("", "Inbox (no list)", !x.list), S.d.lists.map(l => opt(l.id, l.name, x.list===l.id)));
     const tags = h("input",{value:(x.tags||[]).join(", "), placeholder:"e.g. school, client"});
+    const subBox = h("div");
+    const drawSubs = () => subBox.replaceChildren(...subs.map(s => h("div",{class:"row", style:"flex-wrap:nowrap;margin:.25rem 0"},
+      h("input",{type:"checkbox", checked:s.done, "aria-label":"Done", onchange:e => s.done = e.target.checked}),
+      h("input",{value:s.text, "aria-label":"Checklist item", oninput:e => s.text = e.target.value, style:s.done ? "text-decoration:line-through" : ""}),
+      h("button",{class:"btn sm ghost", type:"button", "aria-label":"Remove item", onclick:() => { subs.splice(subs.indexOf(s),1); drawSubs(); }},"✕"))));
+    drawSubs();
+    const newSub = h("input",{placeholder:"Add a step and press Enter", "aria-label":"New checklist item", onkeydown:e => { if (e.key === "Enter"){ e.preventDefault(); const v = newSub.value.trim(); if (v){ subs.push({id:uid(), text:v, done:false}); newSub.value = ""; drawSubs(); } } }});
     return h("form",{onsubmit: async e => {
         e.preventDefault(); if (!title.value.trim()) return title.focus();
         const st = status.value;
-        Object.assign(x, {title:title.value.trim(), desc:desc.value, due:due.value, priority:prio.value, tags:tagsOf(tags.value), updated:now()});
+        Object.assign(x, {title:title.value.trim(), desc:desc.value, due:due.value, time:time.value, rep:rep.value, priority:prio.value, list:list.value, tags:tagsOf(tags.value), subs:subs.filter(s => s.text.trim()), updated:now()});
+        if (x.rep && !x.due) x.due = todayStr();
         if (isNew){ x.id = uid(); x.created = now(); x.status = st; if (st==="done") x.doneAt = now(); S.d.tasks.push(x); log("Tasks","created",x.title); }
         else { setStatus(x, st); log("Tasks","updated",x.title); }
         await save(); close(); (after||render)(); toast("Saved");
       }},
       h("h2",null, isNew ? "Add task" : "Edit task"),
-      field("Task", title), field("Description", desc),
-      h("div",{class:"grid", style:"grid-template-columns:1fr 1fr;gap:.75rem"}, field("Status", status), field("Due date", due), field("Priority", prio), field("Tags", tags, "Separate with commas")),
+      field("Task", title), field("Notes", desc),
+      h("div",{class:"grid", style:"grid-template-columns:1fr 1fr;gap:0 .75rem"}, field("Due date", due), field("Time (reminder)", time), field("Repeat", rep), field("Priority", prio), field("List", list), field("Status", status)),
+      field("Tags", tags, "Separate with commas"),
+      h("label",null,"Checklist"), subBox, newSub,
       h("div",{class:"row", style:"margin-top:1rem"},
         !isNew ? h("button",{class:"btn danger", type:"button", onclick: async () => { if (!confirm(`Delete "${x.title}"?`)) return; S.d.tasks = S.d.tasks.filter(t => t !== x); log("Tasks","deleted",x.title); await save(); close(); (after||render)(); toast("Deleted"); }},"Delete") : null,
+        !isNew && x.status !== "done" ? h("button",{class:"btn", type:"button", onclick:() => { close(); F.task = x.id; go("focus"); }},"⏳ Focus on this") : null,
         h("span",{class:"spacer"}), h("button",{class:"btn", type:"button", onclick:close},"Cancel"), h("button",{class:"btn primary", type:"submit"},"Save")));
+  });
+}
+
+/* ================= REMINDERS ================= */
+// While Klepsydra is open (even minimised or in the tray), tasks with a time ping you.
+const reminded = new Set();
+async function notify(title, body){
+  try {
+    let ok = await isPermissionGranted();
+    if (!ok) ok = (await requestPermission()) === "granted";
+    if (ok) sendNotification({title, body});
+  } catch {}
+}
+function remindCheck(){
+  if (!S.d) return;
+  const n = new Date(), k = todayStr(), hm = pad(n.getHours())+":"+pad(n.getMinutes());
+  for (const x of S.d.tasks){
+    if (x.status !== "done" && x.due === k && x.time === hm && !reminded.has(x.id+k+hm)){
+      reminded.add(x.id+k+hm); beep(); toast("⏰ "+x.title); notify("Klepsydra reminder", x.title);
+    }
+  }
+}
+setInterval(remindCheck, 20000);
+
+/* ================= IMPORT FROM THE KLEPSYDRA WEB APP ================= */
+function importKlepsydraWeb(){
+  pickFile(".json,application/json", async file => {
+    let k; try { k = JSON.parse(await file.text()); } catch { return toast("That file isn't Klepsydra to-do data."); }
+    if (k && k.klepsydra && typeof k.klepsydra === "object") k = k.klepsydra;
+    if (!k || !Array.isArray(k.tasks)) return toast("That file isn't Klepsydra to-do data.");
+    const d = S.d, have = col => new Set(d[col].map(x => x.id)); let n = 0;
+    const lists = have("lists");
+    for (const l of k.lists||[]) if (!lists.has(l.id)){ d.lists.push({id:l.id, name:l.name, color:l.color || FOLDER_COLORS[0]}); n++; }
+    const tasks = have("tasks"), validList = id => d.lists.some(l => l.id === id) ? id : "";
+    for (const t of k.tasks) if (!t.deleted && !tasks.has(t.id)){
+      d.tasks.push({id:t.id, title:t.title||"Untitled", desc:t.notes||"", status:t.done ? "done" : "todo", doneAt:t.doneAt||null, due:t.due||"", time:t.time||"",
+        priority:({3:"high",2:"med",1:"low"})[t.pri]||"", tags:t.tags||[], list:validList(t.list), rep:t.rep||"",
+        subs:(t.subs||[]).map(s => ({id:s.id||uid(), text:s.t ?? s.text ?? "", done:!!(s.d ?? s.done)})), created:t.created||now(), updated:now()}); n++;
+    }
+    const habits = have("habits");
+    for (const x of k.habits||[]) if (!habits.has(x.id)){ d.habits.push({id:x.id, name:x.name, log:x.log||{}, created:now()}); n++; }
+    for (const f of k.focus||[]) { d.focus.push({id:uid(), at:f.at, mins:f.mins, task:f.task||""}); n++; }
+    log("Data","imported",`${n} item(s) from the Klepsydra web app`); await save(); render();
+    toast(`Imported ${n} item(s) from Klepsydra.`);
   });
 }
 
@@ -1279,7 +1520,7 @@ function importLegacy(){
             if (jed){
               const key = await importDek(await unwrapKey(rec.pw, pw.value));
               const old = await decryptData(rec, key);
-              for (const col of ["folders","logins","notes","tasks","income","habits","journal","expenses","subs","focus"]){
+              for (const col of ["folders","logins","notes","tasks","income","habits","journal","expenses","subs","focus","lists"]){
                 const have = new Set(S.d[col].map(x => x.id));
                 for (const x of old[col] || []) if (!have.has(x.id)) { S.d[col].push(x); added++; }
               }
@@ -1333,7 +1574,8 @@ function vSettings(){
           h("button",{class:"btn sm", type:"button", onclick:() => { if (!confirm("This saves your passwords in a plain, unencrypted file. Anyone who opens it can read them. Continue?")) return;
             blobDownload(["name,url,username,password,notes,tags", ...S.d.logins.map(l => [l.name,l.url,l.user,l.pw,l.notes,(l.tags||[]).join(";")].map(csvCell).join(","))].join("\n"), `klepsydra-logins-${todayStr()}.csv`, "text/csv");
             log("Data","exported","Logins to CSV (unencrypted)"); save(); }},"Export CSV"),
-          h("button",{class:"btn sm", type:"button", onclick:importLegacy},"Import from Jediael or My Vault")),
+          h("button",{class:"btn sm", type:"button", onclick:importLegacy},"Import from Jediael or My Vault"),
+          h("button",{class:"btn sm", type:"button", onclick:importKlepsydraWeb},"Import from Klepsydra web app")),
         h("p",{class:"hint"},"Chrome and Edge can export saved passwords as CSV (Settings → Passwords → Export). Import it here, then delete that file.")),
       sec("Danger zone",
         h("p",{class:"small", style:"margin-top:0"},"Erase everything in Klepsydra on this computer and start over. Backup files you saved are not touched."),

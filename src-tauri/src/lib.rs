@@ -106,6 +106,7 @@ async fn breach_range(prefix: String) -> CmdResult<String> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             app.manage(AppState(Mutex::new(Vault::new(dir.join("klepsydra.db")))));
