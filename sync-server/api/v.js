@@ -43,7 +43,9 @@ export async function GET(req) {
   if (!ok) return json(401, { error: "unauthorized" });
   const d = await readText(p.dataPath);
   if (!d) return json(404, { error: "not_found" });
-  return new Response(d.text, { status: 200, headers: { "content-type": "application/json", "cache-control": "no-store", etag: d.etag } });
+  // Vercel's CDN may rewrite the standard ETag header (for example to a weak W/ form
+  // when it compresses), so the version tag also travels in our own header.
+  return new Response(d.text, { status: 200, headers: { "content-type": "application/json", "cache-control": "no-store, no-transform", etag: d.etag, "x-sync-etag": d.etag } });
 }
 
 export async function PUT(req) {
@@ -56,7 +58,7 @@ export async function PUT(req) {
 
   const ok = await checkAuth(p);
   if (ok === false) return json(401, { error: "unauthorized" });
-  const ifMatch = req.headers.get("if-match");
+  const ifMatch = (req.headers.get("if-match") || "").replace(/^W\//, "") || null;
   try {
     if (ok === null) {
       // First upload for this id: remember a fingerprint of the token, never the token itself.

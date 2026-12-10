@@ -106,7 +106,7 @@ fn offline() -> String { "sync_offline".into() }
 /// GET the locked copy. Ok(None) = nothing uploaded yet.
 fn http_get(url: String, token: String) -> CmdResult<Option<(String, String)>> {
     match ureq::get(&url).set("Authorization", &format!("Bearer {token}")).timeout(std::time::Duration::from_secs(30)).call() {
-        Ok(r) => { let etag = r.header("etag").unwrap_or("").to_string(); Ok(Some((etag, r.into_string().map_err(|_| offline())?))) }
+        Ok(r) => { let etag = r.header("x-sync-etag").or(r.header("etag")).unwrap_or("").trim_start_matches("W/").to_string(); Ok(Some((etag, r.into_string().map_err(|_| offline())?))) }
         Err(ureq::Error::Status(404, _)) => Ok(None),
         Err(ureq::Error::Status(401, _)) => Err("sync_unauthorized".into()),
         Err(ureq::Error::Status(code, _)) => Err(format!("The sync server answered {code}.")),
