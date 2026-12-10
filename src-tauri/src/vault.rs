@@ -273,28 +273,39 @@ impl Vault {
         Ok(code)
     }
 
-    pub fn export_backup(&self, dest: &Path) -> R<()> {
+    /// The encrypted backup as JSON text (still locked by the master password).
+    pub fn backup_json(&self) -> R<String> {
         if !self.is_unlocked() { return Err(VaultError::Locked); }
         let b = Backup {
             app: APP.into(), format: FORMAT, kind: "backup".into(),
             header: self.header()?,
             data: B64.encode(self.get("data")?.ok_or(VaultError::NoVault)?),
         };
+        Ok(serde_json::to_string_pretty(&b)?)
+    }
+
+    pub fn export_backup(&self, dest: &Path) -> R<()> {
+        let json = self.backup_json()?;
         let tmp = dest.with_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&b)?)?;
+        std::fs::write(&tmp, json)?;
         std::fs::rename(&tmp, dest)?;
         Ok(())
     }
 
-    /// Replaces this vault with a backup file. Locks afterwards.
-    pub fn restore_backup(&mut self, src: &Path) -> R<()> {
-        let raw = std::fs::read(src)?;
-        let b: Backup = serde_json::from_slice(&raw)?;
+    /// Replaces this vault with backup JSON text. Locks afterwards.
+    pub fn restore_json(&mut self, raw: &[u8]) -> R<()> {
+        let b: Backup = serde_json::from_slice(raw).map_err(|_| VaultError::BadBackup)?;
         if b.app != APP || b.format != FORMAT || b.header.app != APP { return Err(VaultError::BadBackup); }
         let data = B64.decode(&b.data).map_err(|_| VaultError::BadBackup)?;
         if data.len() < 13 { return Err(VaultError::BadBackup); }
         self.lock();
         self.write(Some(&b.header), Some(&data))
+    }
+
+    /// Replaces this vault with a backup file. Locks afterwards.
+    pub fn restore_backup(&mut self, src: &Path) -> R<()> {
+        let raw = std::fs::read(src)?;
+        self.restore_json(&raw)
     }
 
     pub fn reset(&mut self) -> R<()> {

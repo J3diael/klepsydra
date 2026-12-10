@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open as openFileDialog, save as saveFileDialog } from "@tauri-apps/plugin-dialog";
+import { readTextFile, writeTextFile } from "@tauri-apps/plugin-fs";
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
 import "./style.css";
 
@@ -234,7 +235,8 @@ async function restoreBackup(){
   if (st.exists && !confirm("Replace everything in Klepsydra with this backup? Your current data will be overwritten.")) return;
   try {
     await saveChain;
-    await api("vault_restore_backup", {path});
+    const contents = await readTextFile(path);
+    await api("vault_restore_text", {contents});
     lock(); toast("Backup restored. Unlock it with that backup's master password.");
   } catch (err) { toast((errText(err) || "") + " Old Jediael backups go in through Settings → Import instead."); }
 }
@@ -669,10 +671,10 @@ function vTasks(){
   const search = h("input",{type:"search", placeholder:"Search tasks or #tag", "aria-label":"Search tasks", value:ui.q, oninput:e => { ui.q = e.target.value; draw(); }});
   const navBox = h("div",{class:"row", style:"gap:.35rem;margin-bottom:.75rem"});
   function renderNavCounts(){
-    navBox.replaceChildren(viewBtn("today","Today"), viewBtn("tomorrow","Tomorrow"), viewBtn("week","Next 7 days"), viewBtn("inbox","Inbox"),
+    navBox.replaceChildren(...[viewBtn("today","Today"), viewBtn("tomorrow","Tomorrow"), viewBtn("week","Next 7 days"), viewBtn("inbox","Inbox"),
       d.lists.map(l => viewBtn("list:"+l.id, l.name, l.color)),
       h("button",{class:"btn sm ghost", type:"button", onclick:() => editList(null)},"+ List"),
-      tags.map(g => viewBtn("tag:"+g, "#"+g)), viewBtn("all","All"), viewBtn("done","Completed"));
+      tags.map(g => viewBtn("tag:"+g, "#"+g)), viewBtn("all","All"), viewBtn("done","Completed")].flat());
   }
   renderNavCounts();
   const matches = x => { const q = ui.q.trim().toLowerCase(); return !q || [x.title, x.desc, ...(x.tags||[]).map(s => "#"+s), ...(x.subs||[]).map(s => s.text)].some(s => (s||"").toLowerCase().includes(q)); };
@@ -1463,7 +1465,7 @@ async function downloadBackup(){
   if (!path) return;
   S.d.meta.lastBackup = now(); log("Data","backup","Encrypted backup saved");
   await save();
-  try { await api("vault_export_backup", {path}); toast("Encrypted backup saved"); }
+  try { await writeTextFile(path, await api("vault_backup_text")); toast("Encrypted backup saved"); }
   catch (err) { toast("Backup failed: " + (errText(err) || "")); }
   if (S.view === "dashboard" || S.view === "settings") render();
 }
@@ -1471,7 +1473,7 @@ async function blobDownload(text, filename){
   const ext = filename.split(".").pop();
   const path = await saveFileDialog({defaultPath:filename, filters:[{name:ext.toUpperCase(), extensions:[ext]}]});
   if (!path) return false;
-  try { await api("write_text_file", {path, contents:text}); toast("Saved " + filename); return true; }
+  try { await writeTextFile(path, text); toast("Saved " + filename); return true; }
   catch (err) { toast("Couldn't save: " + (errText(err) || "")); return false; }
 }
 const csvCell = v => { const s = String(v ?? ""); return /[",\n\r]/.test(s) ? `"${s.replace(/"/g,'""')}"` : s; };

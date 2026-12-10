@@ -4,5 +4,6 @@
   "description": "Klepsydra main window",
   "windows": ["main"],
   "permissions": ["core:default", "dialog:allow-open", "dialog:allow-save", "dialog:allow-message", "dialog:allow-confirm",
-    "notification:default"]
+    "notification:default",
+    "fs:allow-read-text-file", "fs:allow-write-text-file"]
 }

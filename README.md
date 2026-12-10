@@ -23,7 +23,7 @@ Old HTML Jediael or My Vault backups go in through **Settings → Import from Je
 2. Pomodoro focus, habits, journal, budget and expenses, subscriptions (v0.2)
 3. 2FA codes and breach check (v0.3)
 4. Klepsydra to-do features: lists, quick add, repeats, priority matrix, reminders (v0.4)
-5. Android app
+5. Android app (v0.5): APK built by GitHub Actions. Phone and PC keep separate vaults; move data with an encrypted backup.
 
 ## For developers
 

@@ -1,4 +1,4 @@
-name: Build Windows installer
+name: Build Windows and Android
 
 on:
   push:
@@ -44,7 +44,74 @@ jobs:
           tagName: v__VERSION__
           releaseName: Klepsydra v__VERSION__
           releaseBody: |
-            Download the file ending in **x64-setup.exe** below and run it.
-            Windows may say "Windows protected your PC" the first time. Click **More info**, then **Run anyway**.
+            **Windows:** download the file ending in **x64-setup.exe** and run it. If Smart App Control blocks it, turn it off in Windows Security → App & browser control → Smart App Control settings.
+            **Android:** open this page on your phone, download the file ending in **android.apk**, and allow your browser to install apps when asked.
           releaseDraft: false
           prerelease: false
+
+  android:
+    needs: windows
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK and build tools
+        run: sdkmanager "ndk;27.0.12077973" "platforms;android-34" "build-tools;34.0.0"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install frontend packages
+        run: npm ci
+
+      - name: Build the Android app
+        run: |
+          export NDK_HOME="$ANDROID_HOME/ndk/27.0.12077973"
+          npx tauri android init --ci
+          npx tauri icon app-icon.png
+          npx tauri android build --apk --target aarch64 --ci
+
+      - name: Sign the APK
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          APK=$(ls src-tauri/gen/android/app/build/outputs/apk/universal/release/*.apk | head -1)
+          BT="$ANDROID_HOME/build-tools/34.0.0"
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > ks.jks
+            PW="$KEY_PASSWORD"
+          else
+            echo "::warning::No ANDROID_KEYSTORE_B64 secret. Using a one-off key, so the next version will need an uninstall first."
+            PW=$(openssl rand -hex 16)
+            keytool -genkeypair -keystore ks.jks -alias klepsydra -keyalg RSA -keysize 2048 -validity 10000 -storepass "$PW" -keypass "$PW" -dname "CN=Klepsydra"
+          fi
+          export PW
+          "$BT/zipalign" -p -f 4 "$APK" aligned.apk
+          "$BT/apksigner" sign --ks ks.jks --ks-key-alias klepsydra --ks-pass env:PW --key-pass env:PW --out "Klepsydra_${VERSION}_android.apk" aligned.apk
+          rm -f ks.jks
+
+      - name: Add the APK to the release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.VERSION }}
+          files: Klepsydra_${{ env.VERSION }}_android.apk

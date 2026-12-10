@@ -2,9 +2,13 @@ mod vault;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
+#[cfg(desktop)]
 use tauri::menu::{Menu, MenuItem};
+#[cfg(desktop)]
 use tauri::tray::TrayIconBuilder;
-use tauri::{Emitter, Manager, State};
+#[cfg(desktop)]
+use tauri::Emitter;
+use tauri::{Manager, State};
 use vault::Vault;
 
 struct AppState(Mutex<Vault>);
@@ -69,15 +73,20 @@ async fn vault_restore_backup(state: State<'_, AppState>, path: String) -> CmdRe
     with(&state, |v| v.restore_backup(&PathBuf::from(path)))
 }
 
+/// Backup as text, so the app can save it anywhere (Android hands back content:// links, not paths).
+#[tauri::command]
+async fn vault_backup_text(state: State<'_, AppState>) -> CmdResult<String> {
+    with(&state, |v| v.backup_json())
+}
+
+#[tauri::command]
+async fn vault_restore_text(state: State<'_, AppState>, contents: String) -> CmdResult<()> {
+    with(&state, |v| v.restore_json(contents.as_bytes()))
+}
+
 #[tauri::command]
 fn vault_reset(state: State<AppState>) -> CmdResult<()> {
     with(&state, |v| v.reset())
-}
-
-/// Writes a file the person picked in a Save dialog (CSV export, templates).
-#[tauri::command]
-fn write_text_file(path: String, contents: String) -> CmdResult<()> {
-    std::fs::write(path, contents).map_err(|e| e.to_string())
 }
 
 /// Have I Been Pwned range lookup (k-anonymity). Takes only the first five
@@ -91,7 +100,7 @@ async fn breach_range(prefix: String) -> CmdResult<String> {
     tauri::async_runtime::spawn_blocking(move || {
         ureq::get(&url)
             .set("Add-Padding", "true")
-            .set("User-Agent", "Klepsydra-desktop")
+            .set("User-Agent", "Klepsydra-app")
             .timeout(std::time::Duration::from_secs(15))
             .call()
             .map_err(|_| "Couldn't reach the leak checker. Check your internet connection.".to_string())?
@@ -102,37 +111,46 @@ async fn breach_range(prefix: String) -> CmdResult<String> {
     .map_err(|e| e.to_string())?
 }
 
+/// System tray (desktop only): open, lock now, quit.
+#[cfg(desktop)]
+fn tray(app: &mut tauri::App) -> tauri::Result<()> {
+    let show = MenuItem::with_id(app, "show", "Open Klepsydra", true, None::<&str>)?;
+    let lock = MenuItem::with_id(app, "lock", "Lock now", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show, &lock, &quit])?;
+    let mut tray = TrayIconBuilder::new().tooltip("Klepsydra").menu(&menu).show_menu_on_left_click(true)
+        .on_menu_event(|app, ev| match ev.id.as_ref() {
+            "show" => if let Some(w) = app.get_webview_window("main") { let _ = w.show(); let _ = w.unminimize(); let _ = w.set_focus(); },
+            "lock" => {
+                if let Some(s) = app.try_state::<AppState>() { if let Ok(mut v) = s.0.lock() { v.lock(); } }
+                let _ = app.emit("lock-now", ());
+            }
+            "quit" => app.exit(0),
+            _ => {}
+        });
+    if let Some(icon) = app.default_window_icon() { tray = tray.icon(icon.clone()); }
+    tray.build(app)?;
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_fs::init())
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             app.manage(AppState(Mutex::new(Vault::new(dir.join("klepsydra.db")))));
 
-            let show = MenuItem::with_id(app, "show", "Open Klepsydra", true, None::<&str>)?;
-            let lock = MenuItem::with_id(app, "lock", "Lock now", true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show, &lock, &quit])?;
-            let mut tray = TrayIconBuilder::new().tooltip("Klepsydra").menu(&menu).show_menu_on_left_click(true)
-                .on_menu_event(|app, ev| match ev.id.as_ref() {
-                    "show" => if let Some(w) = app.get_webview_window("main") { let _ = w.show(); let _ = w.unminimize(); let _ = w.set_focus(); },
-                    "lock" => {
-                        if let Some(s) = app.try_state::<AppState>() { if let Ok(mut v) = s.0.lock() { v.lock(); } }
-                        let _ = app.emit("lock-now", ());
-                    }
-                    "quit" => app.exit(0),
-                    _ => {}
-                });
-            if let Some(icon) = app.default_window_icon() { tray = tray.icon(icon.clone()); }
-            tray.build(app)?;
+            #[cfg(desktop)]
+            tray(app)?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             vault_status, vault_create, vault_unlock, vault_recover, vault_save, vault_lock,
             vault_change_password, vault_new_recovery_code, vault_export_backup, vault_restore_backup,
-            vault_reset, write_text_file, breach_range
+            vault_backup_text, vault_restore_text, vault_reset, breach_range
         ])
         .run(tauri::generate_context!())
         .expect("error while running Klepsydra");
