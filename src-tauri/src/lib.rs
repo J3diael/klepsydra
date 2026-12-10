@@ -80,6 +80,28 @@ fn write_text_file(path: String, contents: String) -> CmdResult<()> {
     std::fs::write(path, contents).map_err(|e| e.to_string())
 }
 
+/// Have I Been Pwned range lookup (k-anonymity). Takes only the first five
+/// hex characters of a SHA-1 fingerprint; the password itself never leaves.
+#[tauri::command]
+async fn breach_range(prefix: String) -> CmdResult<String> {
+    if prefix.len() != 5 || !prefix.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("Invalid fingerprint prefix.".into());
+    }
+    let url = format!("https://api.pwnedpasswords.com/range/{}", prefix.to_ascii_uppercase());
+    tauri::async_runtime::spawn_blocking(move || {
+        ureq::get(&url)
+            .set("Add-Padding", "true")
+            .set("User-Agent", "Klepsydra-desktop")
+            .timeout(std::time::Duration::from_secs(15))
+            .call()
+            .map_err(|_| "Couldn't reach the leak checker. Check your internet connection.".to_string())?
+            .into_string()
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -109,7 +131,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             vault_status, vault_create, vault_unlock, vault_recover, vault_save, vault_lock,
             vault_change_password, vault_new_recovery_code, vault_export_backup, vault_restore_backup,
-            vault_reset, write_text_file
+            vault_reset, write_text_file, breach_range
         ])
         .run(tauri::generate_context!())
         .expect("error while running Klepsydra");

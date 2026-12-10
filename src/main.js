@@ -15,7 +15,7 @@ const PRIOS = [["","None"],["low","Low"],["med","Medium"],["high","High"]];
 const CLOCKS = [["Manila","Asia/Manila"],["Tokyo","Asia/Tokyo"],["London","Europe/London"],["New York","America/New_York"]];
 const VIEWS = [
   ["dashboard","Dashboard","◧"],["tasks","Tasks","☑"],["focus","Focus","⏳"],["habits","Habits","◎"],["calendar","Calendar","▦"],
-  ["journal","Journal","✍"],["notes","Notes","✎"],["vault","Vault","🔑"],["income","Income","₱"],["budget","Budget","⚖"],
+  ["journal","Journal","✍"],["notes","Notes","✎"],["vault","Vault","🔑"],["auth","2FA codes","🔐"],["income","Income","₱"],["budget","Budget","⚖"],
   ["subs","Subscriptions","↻"],["folders","Folders","▤"],["favorites","Favorites","★"],
   ["generator","Generator","⚄"],["activity","Activity","↺"],["settings","Settings","⚙"]
 ];
@@ -257,7 +257,7 @@ function go(view, ui){
   renderSide(); render(); window.scrollTo(0,0);
 }
 function render(){
-  const fn = {dashboard:vDashboard, vault:vVault, notes:vNotes, tasks:vTasks, calendar:vCalendar, income:vIncome, folders:vFolders, favorites:vFavorites, generator:vGenerator, activity:vActivity, settings:vSettings, focus:vFocus, habits:vHabits, journal:vJournal, budget:vBudget, subs:vSubs}[S.view] || vDashboard;
+  const fn = {dashboard:vDashboard, vault:vVault, notes:vNotes, tasks:vTasks, calendar:vCalendar, income:vIncome, folders:vFolders, favorites:vFavorites, generator:vGenerator, activity:vActivity, settings:vSettings, focus:vFocus, auth:vAuth, habits:vHabits, journal:vJournal, budget:vBudget, subs:vSubs}[S.view] || vDashboard;
   $("main").replaceChildren(fn());
 }
 function head(title, ...right){ return h("div",{class:"head"}, h("h1",null,title), right); }
@@ -334,6 +334,7 @@ function vDashboard(){
   const subsMonthly = activeSubs.filter(s => s.currency===cur).reduce((a,s)=>a+perMonth(s),0);
   const renewals = activeSubs.filter(s => daysUntil(s.next) <= 7).sort((a,b) => a.next.localeCompare(b.next));
   const weak = d.logins.filter(l => l.pw && strength(l.pw).score <= 1).length;
+  const leakedN = d.logins.filter(l => l.breach?.count > 0).length, checkedN = d.logins.filter(l => l.breach).length;
   const reused = reusedSet(), reusedN = d.logins.filter(l => reused.has(l.pw)).length;
   const lb = d.meta.lastBackup, days = lb ? Math.floor((now()-lb)/86400000) : null;
   const backupOk = lb && (days < 7 || d.meta.updated <= lb);
@@ -352,7 +353,8 @@ function vDashboard(){
     [true, "Recovery code is set"],
     [d.settings.autoLock > 0, d.settings.autoLock ? `Auto-lock after ${d.settings.autoLock} min` : "Auto-lock is off"],
     [weak === 0, weak ? `${weak} weak password(s)` : "No weak passwords"],
-    [reusedN === 0, reusedN ? `${reusedN} login(s) share a password` : "No reused passwords"]
+    [reusedN === 0, reusedN ? `${reusedN} login(s) share a password` : "No reused passwords"],
+    [leakedN === 0 && checkedN > 0, leakedN ? `${leakedN} password(s) found in data leaks` : checkedN ? "No leaked passwords found" : "Passwords not checked for leaks yet"]
   ];
   return h("div",null,
     head(`${greet}, ${d.profile.name}`, h("span",{class:"muted small"}, new Date().toLocaleDateString(undefined,{weekday:"long",month:"long",day:"numeric"}))),
@@ -371,7 +373,8 @@ function vDashboard(){
         h("button",{class:"btn sm", type:"button", onclick:() => editTask(null, render)},"+ Task")),
       h("div",{class:"card"}, h("h2",null,"Vault protection"),
         h("ul",{class:"list"}, protect.map(([ok,txt]) => h("li",{class:"li"}, h("span",{style:`color:${ok?"var(--ok)":"var(--danger)"};font-weight:700`}, ok?"✓":"!"), txt))),
-        !backupOk ? h("button",{class:"btn sm primary", type:"button", onclick:downloadBackup},"Download backup now") : null),
+        h("div",{class:"row"}, !backupOk ? h("button",{class:"btn sm primary", type:"button", onclick:downloadBackup},"Save backup now") : null,
+          d.logins.length ? h("button",{class:"btn sm", type:"button", onclick:runBreachCheck},"Check for leaks") : null)),
       h("div",{class:"card"}, h("h2",null,"Recent logins"),
         d.logins.length ? h("ul",{class:"list"}, [...d.logins].sort((a,b)=>b.updated-a.updated).slice(0,5).map(l => h("li",{class:"li"}, avatar(l.name,l.url||l.name), h("div",{class:"grow"}, h("div",{class:"name"},l.name), h("div",{class:"meta"},l.user||host(l.url))),
           h("button",{class:"btn sm", type:"button", onclick:() => copy(l.pw,"Password")},"Copy password")))) : h("p",{class:"muted"},"No logins yet.")),
@@ -405,7 +408,7 @@ function vVault(){
     if (!items.length) return listBox.replaceChildren(h("div",{class:"empty"},"Nothing matches."));
     const card = l => {
       const s = l.pw ? strength(l.pw) : null;
-      const flags = [s && s.score <= 1 ? h("span",{class:"chip", style:"color:var(--danger)"},"weak") : null, reused.has(l.pw) ? h("span",{class:"chip", style:"color:var(--p-med)"},"reused") : null];
+      const flags = [l.breach?.count > 0 ? h("span",{class:"chip", style:"color:var(--danger);font-weight:700"},"leaked") : null, s && s.score <= 1 ? h("span",{class:"chip", style:"color:var(--danger)"},"weak") : null, reused.has(l.pw) ? h("span",{class:"chip", style:"color:var(--p-med)"},"reused") : null, l.totp ? h("span",{class:"chip"},"2FA") : null];
       return h("div",{class:"card item"}, avatar(l.name, l.url||l.name),
         h("div",{class:"grow clickable", onclick:() => editLogin(l)}, h("div",{class:"name"}, l.name, " ", flags), h("div",{class:"meta"}, [l.user, host(l.url)].filter(Boolean).join(" · ")), h("div",null, l.folderId ? h("span",{class:"chip"},"▤ "+(folderName(l.folderId)||"")) : null, tagChips(l.tags))),
         h("div",{class:"acts"}, favBtn(l, draw), h("button",{class:"btn sm", type:"button", onclick:() => copy(l.user,"Username")},"Copy user"), h("button",{class:"btn sm", type:"button", onclick:() => copy(l.pw,"Password")},"Copy password"), h("button",{class:"btn sm", type:"button", onclick:() => editLogin(l)},"Open")));
@@ -413,7 +416,7 @@ function vVault(){
     listBox.replaceChildren(h("div",{class:"grid "+(ui.layout==="grid"?"g3":""), style: ui.layout==="list" ? "gap:.5rem" : ""}, items.map(card)));
   }
   draw();
-  return h("div",null, head("Vault", h("button",{class:"btn primary", type:"button", onclick:() => editLogin(null)},"+ Add login")),
+  return h("div",null, head("Vault", h("button",{class:"btn", type:"button", onclick:runBreachCheck},"Check for leaks"), h("button",{class:"btn primary", type:"button", onclick:() => editLogin(null)},"+ Add login")),
     h("div",{class:"toolbar"}, search, fsel, favT, lay), listBox);
 }
 function editLogin(l, preset){
@@ -431,11 +434,15 @@ function editLogin(l, preset){
     const tags = h("input",{value:(l.tags||[]).join(", "), placeholder:"e.g. bank, school"});
     const fav = h("input",{type:"checkbox", checked:l.fav});
     const notes = h("textarea",{placeholder:"Security questions, PIN hints, backup codes..."}, l.notes||"");
+    const totp = h("input",{class:"mono", value:l.totp||"", placeholder:"Setup key or otpauth:// link (optional)", autocomplete:"off"});
+    const totpBox = h("div",null, totpWidget(l.totp||""));
+    totp.oninput = () => totpBox.replaceChildren(totpWidget(totp.value) || (totp.value.trim() ? h("div",{class:"hint", style:"color:var(--danger)"},"Not a valid setup key yet.") : ""));
     const err = h("div",{class:"err", role:"alert"});
     return h("form",{autocomplete:"off", onsubmit: async e => {
         e.preventDefault();
         if (!name.value.trim()) { err.textContent = "Give it a name."; return name.focus(); }
-        Object.assign(l, {name:name.value.trim(), url:url.value.trim(), user:user.value.trim(), pw:pw.value, folderId:folder.value, tags:tagsOf(tags.value), fav:fav.checked, notes:notes.value, updated:now()});
+        Object.assign(l, {name:name.value.trim(), url:url.value.trim(), user:user.value.trim(), pw:pw.value, folderId:folder.value, tags:tagsOf(tags.value), fav:fav.checked, notes:notes.value, totp:totp.value.trim(), updated:now()});
+        if (l.breach && l.breach.pwAt !== l.pw) delete l.breach;
         if (isNew){ l.id = uid(); l.created = now(); S.d.logins.push(l); }
         log("Vault", isNew ? "created" : "updated", l.name);
         await save(); close(); render(); toast("Saved");
@@ -445,6 +452,8 @@ function editLogin(l, preset){
       h("label",null,"Password"), h("div",{class:"row"}, h("div",{class:"grow"},pw), showB, h("button",{class:"btn sm", type:"button", onclick:() => copy(pw.value,"Password")},"Copy"), gen), mBox,
       h("div",{class:"grid", style:"grid-template-columns:1fr 1fr;gap:.75rem"}, field("Folder", folder), field("Tags", tags, "Separate with commas")),
       h("label",{class:"row", style:"font-weight:500"}, fav, "Favorite"),
+      field("2FA setup key", totp), totpBox,
+      l.breach?.count > 0 ? h("div",{class:"warn", style:"margin-top:.75rem"}, `This password appeared in ${l.breach.count.toLocaleString()} known data leak(s). Change it on the website, then update it here.`) : null,
       field("Notes", notes),
       !isNew ? h("div",{class:"hint"}, "Created "+fmtTime(l.created||l.updated)+" · Last changed "+fmtTime(l.updated)) : null,
       err,
@@ -1080,6 +1089,133 @@ function editSub(s){
   });
 }
 
+/* ================= 2FA CODES (TOTP, RFC 6238) ================= */
+// Accepts a setup key ("JBSW Y3DP EHPK 3PXP") or an otpauth:// link.
+function parseTotp(raw){
+  if (!raw) return null;
+  let secret = raw.trim(), digits = 6, period = 30, algo = "SHA-1", issuer = "", account = "";
+  if (/^otpauth:\/\//i.test(secret)){
+    try {
+      const u = new URL(secret);
+      const label = decodeURIComponent(u.pathname.replace(/^\/+/,""));
+      [issuer, account] = label.includes(":") ? label.split(":") : ["", label];
+      secret = u.searchParams.get("secret") || "";
+      digits = parseInt(u.searchParams.get("digits")||"6",10) || 6;
+      period = parseInt(u.searchParams.get("period")||"30",10) || 30;
+      algo = ({SHA1:"SHA-1", SHA256:"SHA-256", SHA512:"SHA-512"})[(u.searchParams.get("algorithm")||"SHA1").toUpperCase()] || "SHA-1";
+      issuer = u.searchParams.get("issuer") || issuer;
+    } catch { return null; }
+  }
+  secret = secret.toUpperCase().replace(/[\s-]/g,"").replace(/=+$/,"");
+  if (!/^[A-Z2-7]{16,}$/.test(secret) || ![6,7,8].includes(digits) || period < 10 || period > 120) return null;
+  return {secret, digits, period, algo, issuer:issuer.trim(), account:account.trim()};
+}
+function base32(s){
+  const A = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"; let bits = 0, val = 0; const out = [];
+  for (const c of s){ val = (val << 5) | A.indexOf(c); bits += 5; if (bits >= 8){ out.push((val >>> (bits-8)) & 255); bits -= 8; } }
+  return new Uint8Array(out);
+}
+async function totpCode(cfg, t = now()){
+  const counter = Math.floor(t/1000/cfg.period), msg = new Uint8Array(8);
+  let c = counter; for (let i = 7; i >= 0; i--){ msg[i] = c & 255; c = Math.floor(c/256); }
+  const key = await crypto.subtle.importKey("raw", base32(cfg.secret), {name:"HMAC", hash:cfg.algo}, false, ["sign"]);
+  const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, msg));
+  const o = mac[mac.length-1] & 15;
+  const bin = ((mac[o] & 127) << 24) | (mac[o+1] << 16) | (mac[o+2] << 8) | mac[o+3];
+  return String(bin % 10 ** cfg.digits).padStart(cfg.digits, "0");
+}
+const secsLeft = cfg => cfg.period - Math.floor(now()/1000) % cfg.period;
+const fmtCode = c => c.length === 6 ? c.slice(0,3)+" "+c.slice(3) : c;
+// Live code widget: refreshes itself every second while it is on screen.
+function totpWidget(raw, compact){
+  const cfg = parseTotp(raw); if (!cfg) return null;
+  const code = h("span",{class:"mono", style:`font-weight:700;font-size:${compact ? "1rem" : "1.5rem"};letter-spacing:.05em`}, "··· ···");
+  const left = h("span",{class:"small muted", style:"font-variant-numeric:tabular-nums"});
+  let current = "";
+  const el = h("div",{class:"row", style:"gap:.5rem;flex-wrap:nowrap"}, code, left,
+    h("button",{class:"btn sm", type:"button", onclick: ev => { ev.stopPropagation(); copy(current, "2FA code"); }},"Copy code"));
+  const upd = async () => {
+    if (!el.isConnected && el.dataset.started) return clearInterval(timer);
+    el.dataset.started = "1";
+    current = await totpCode(cfg); code.textContent = fmtCode(current);
+    const s = secsLeft(cfg); left.textContent = s+"s"; left.style.color = s <= 5 ? "var(--danger)" : "";
+  };
+  const timer = setInterval(upd, 1000); upd();
+  return el;
+}
+function vAuth(){
+  const ui = S.ui; ui.q ??= "";
+  const listBox = h("div");
+  const search = h("input",{type:"search", placeholder:"Search accounts", "aria-label":"Search 2FA accounts", value:ui.q, oninput:e => { ui.q = e.target.value; draw(); }});
+  function draw(){
+    const q = ui.q.trim().toLowerCase();
+    const items = S.d.logins.filter(l => l.totp && (!q || [l.name,l.user,l.url].some(s => (s||"").toLowerCase().includes(q)))).sort((a,b) => a.name.localeCompare(b.name));
+    listBox.replaceChildren(items.length ? h("div",{class:"grid g2"}, items.map(l => h("div",{class:"card"},
+      h("div",{class:"row"}, avatar(l.name, l.url||l.name), h("div",{class:"grow clickable", onclick:() => editLogin(l)}, h("div",{class:"name"}, l.name), h("div",{class:"meta"}, l.user || host(l.url)))),
+      h("div",{style:"margin-top:.6rem"}, totpWidget(l.totp) || h("span",{class:"err"},"This setup key isn't valid. Open the login to fix it.")))))
+      : h("div",{class:"empty"}, S.d.logins.some(l => l.totp) ? "Nothing matches." : "No 2FA accounts yet."));
+  }
+  draw();
+  return h("div",null, head("2FA codes", h("button",{class:"btn primary", type:"button", onclick:addAuth},"+ Add account")),
+    h("p",{class:"hint", style:"margin-top:-.5rem"},"These are the 6-digit login codes, like Google Authenticator. They're stored inside your logins, so they're encrypted and included in backups."),
+    h("div",{class:"toolbar"}, search), listBox);
+}
+function addAuth(){
+  openDialog(close => {
+    const pick = h("select",null, opt("", "New account (not in the vault yet)", true), S.d.logins.filter(l => !l.totp).sort((a,b)=>a.name.localeCompare(b.name)).map(l => opt(l.id, l.name+(l.user ? " · "+l.user : ""), false)));
+    const name = h("input",{placeholder:"e.g. Google, Facebook, GCash"});
+    const key = h("input",{class:"mono", required:true, placeholder:"Setup key or otpauth:// link", autocomplete:"off"});
+    const err = h("div",{class:"err", role:"alert"}), preview = h("div");
+    key.oninput = () => { err.textContent = ""; preview.replaceChildren(totpWidget(key.value) || ""); const c = parseTotp(key.value); if (c?.issuer && !name.value) name.value = c.issuer; };
+    pick.onchange = () => name.parentElement.classList.toggle("hidden", !!pick.value);
+    return h("form",{onsubmit: async e => {
+        e.preventDefault();
+        if (!parseTotp(key.value)) return err.textContent = "That doesn't look like a setup key. It's usually 16 or 32 letters and numbers.";
+        let l = S.d.logins.find(x => x.id === pick.value);
+        if (!l){
+          if (!name.value.trim()) return err.textContent = "Give the account a name.";
+          const c = parseTotp(key.value);
+          l = {id:uid(), name:name.value.trim(), url:"", user:c.account||"", pw:"", tags:[], folderId:"", fav:false, notes:"", created:now(), updated:now()};
+          S.d.logins.push(l);
+        }
+        l.totp = key.value.trim(); l.updated = now();
+        log("2FA","created",l.name); await save(); close(); render(); toast("2FA account added");
+      }},
+      h("h2",null,"Add 2FA account"),
+      h("p",{class:"small muted", style:"margin-top:0"},"When a site shows a QR code for two-factor setup, tap \"Can't scan it?\" or \"Enter key manually\" to see the setup key, and paste it here."),
+      field("Attach to", pick), h("div",null, field("Account name", name)), field("Setup key", key), preview, err,
+      h("div",{class:"row", style:"margin-top:1rem"}, h("span",{class:"spacer"}), h("button",{class:"btn", type:"button", onclick:close},"Cancel"), h("button",{class:"btn primary", type:"submit"},"Add")));
+  });
+}
+
+/* ================= BREACH CHECK (Have I Been Pwned, k-anonymity) ================= */
+// Only the first 5 characters of each password's SHA-1 fingerprint leave this computer.
+async function sha1Hex(s){ return [...new Uint8Array(await crypto.subtle.digest("SHA-1", te.encode(s)))].map(b => b.toString(16).padStart(2,"0")).join("").toUpperCase(); }
+async function breachCount(pw){
+  const hx = await sha1Hex(pw), prefix = hx.slice(0,5), suffix = hx.slice(5);
+  const body = await api("breach_range", {prefix});
+  for (const line of body.split(/\r?\n/)){ const [suf, n] = line.trim().split(":"); if (suf === suffix) return parseInt(n,10) || 0; }
+  return 0;
+}
+async function runBreachCheck(){
+  const items = S.d.logins.filter(l => l.pw);
+  if (!items.length) return toast("No saved passwords to check.");
+  if (!confirm(`Check ${items.length} password(s) against known data leaks?\n\nOnly a 5-character piece of each password's fingerprint is sent to haveibeenpwned.com. Your passwords never leave this computer.`)) return;
+  const byPw = new Map(); let done = 0, failed = false;
+  toast("Checking for leaks…");
+  for (const l of items){
+    try {
+      if (!byPw.has(l.pw)) byPw.set(l.pw, await breachCount(l.pw));
+      l.breach = {count:byPw.get(l.pw), at:now()}; done++;
+    } catch (e) { failed = errText(e) || "Couldn't reach the leak checker."; break; }
+  }
+  const leaked = items.filter(l => l.breach?.count > 0).length;
+  log("Vault","checked",`Leak check: ${leaked} of ${done} leaked`);
+  await save(); render();
+  if (failed) toast(`Stopped after ${done}: ${failed}`);
+  else toast(leaked ? `${leaked} password(s) found in leaks. Change those first.` : "Good news: none of your passwords appear in known leaks.");
+}
+
 /* ================= SETTINGS & DATA ================= */
 async function downloadBackup(){
   const path = await saveFileDialog({defaultPath:`klepsydra-backup-${todayStr()}.json`, filters:[{name:"Klepsydra backup", extensions:["json"]}]});
@@ -1203,8 +1339,8 @@ function vSettings(){
         h("p",{class:"small", style:"margin-top:0"},"Erase everything in Klepsydra on this computer and start over. Backup files you saved are not touched."),
         h("button",{class:"btn danger", type:"button", onclick:resetVault},"Reset vault")),
       sec("About",
-        h("div",{class:"brand"}, h("div",{class:"logo"},"K"), h("div",null, h("strong",null,"Klepsydra"), h("div",{class:"small muted"},"Version 0.2.0 · private Life OS"))),
-        h("p",{class:"small"}, "Everything is encrypted with AES-256-GCM in one SQLite file on this computer. Your master password and recovery code are stretched with Argon2id (64 MB, 3 passes). The app has no internet access, so nothing you type leaves this computer."))));
+        h("div",{class:"brand"}, h("div",{class:"logo"},"K"), h("div",null, h("strong",null,"Klepsydra"), h("div",{class:"small muted"},"Version 0.3.0 · private Life OS"))),
+        h("p",{class:"small"}, "Everything is encrypted with AES-256-GCM in one SQLite file on this computer. Your master password and recovery code are stretched with Argon2id (64 MB, 3 passes). The app has no internet access except the leak check you start yourself, which sends only a 5-character fingerprint piece, never a password."))));
 }
 function changeMaster(){
   openDialog(close => {

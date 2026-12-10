@@ -21,7 +21,7 @@ Old HTML Jediael or My Vault backups go in through **Settings → Import from Je
 
 1. Jediael features as a Windows app with the Rust engine (v0.1)
 2. Pomodoro focus, habits, journal, budget and expenses, subscriptions (v0.2)
-3. 2FA codes and breach check
+3. 2FA codes and breach check (v0.3)
 4. Klepsydra to-do features (lists, quick add, repeats, priority matrix)
 5. Android app
 
