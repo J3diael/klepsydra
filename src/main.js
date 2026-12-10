@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open as openFileDialog, save as saveFileDialog } from "@tauri-apps/plugin-dialog";
 import { readTextFile, writeTextFile } from "@tauri-apps/plugin-fs";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
 import "./style.css";
 import { version as APP_VERSION } from "../package.json";
@@ -1668,6 +1669,48 @@ function joinFromDevice(){
   });
 }
 
+/* ================= UPDATES ================= */
+// Each release publishes latest.json next to the installers. The app checks it on
+// start and every few hours, and offers a one-click update when there's a newer version.
+const UPDATE_URL = "https://github.com/J3diael/klepsydra/releases/latest/download/latest.json";
+const IS_ANDROID = /Android/i.test(navigator.userAgent);
+const vnum = v => String(v||"").replace(/^v/,"").split(".").map(n => parseInt(n,10) || 0);
+function newerThan(a, b){ const x = vnum(a), y = vnum(b); for (let i = 0; i < 3; i++){ if ((x[i]||0) !== (y[i]||0)) return (x[i]||0) > (y[i]||0); } return false; }
+const UP = {info:null, hidden:false, checking:false, busy:false};
+async function checkUpdates(manual){
+  if (UP.checking) return; UP.checking = true;
+  try {
+    const m = JSON.parse(await api("update_check", {url:UPDATE_URL}));
+    if (m && newerThan(m.version, APP_VERSION) && (IS_ANDROID ? m.android?.url : m.windows?.url)){
+      UP.info = m; if (manual) UP.hidden = false; showUpdateBanner();
+    } else if (manual) toast(`You're on the latest version (${APP_VERSION}).`);
+  } catch (e) { if (manual) toast(errText(e) || "Couldn't check for updates."); }
+  finally { UP.checking = false; }
+}
+function showUpdateBanner(){
+  let el = $("upd"); const m = UP.info;
+  if (!m || UP.hidden){ if (el) el.remove(); return; }
+  if (!el){ el = h("div",{id:"upd", class:"upd", role:"status"}); document.body.append(el); }
+  const btn = h("button",{class:"btn primary sm", type:"button", disabled:UP.busy, onclick:installUpdate}, UP.busy ? "Downloading…" : "Update now");
+  el.replaceChildren(
+    h("div",{class:"grow"}, h("strong",null,`Klepsydra ${m.version} is available`), m.notes ? h("div",{class:"small muted"}, m.notes) : null),
+    btn, UP.busy ? null : h("button",{class:"btn ghost sm", type:"button", onclick:() => { UP.hidden = true; showUpdateBanner(); }},"Later"));
+}
+async function installUpdate(){
+  const m = UP.info; if (!m || UP.busy) return;
+  if (IS_ANDROID){
+    try { await openUrl(m.android.url); toast("Downloading the new version. Open it when it finishes and tap Install."); }
+    catch { toast("Couldn't open the download. Try again from Settings → About."); }
+    return;
+  }
+  if (!confirm(`Install Klepsydra ${m.version} now? Klepsydra will close, update, and open again. Your data stays as it is.`)) return;
+  UP.busy = true; showUpdateBanner();
+  try { await saveChain; await api("update_install", {url:m.windows.url, sha256:m.windows.sha256}); }
+  catch (e) { UP.busy = false; showUpdateBanner(); toast(errText(e) || "The update didn't install."); }
+}
+setTimeout(() => checkUpdates(false), 5000);
+setInterval(() => checkUpdates(false), 6 * 3600 * 1000);
+
 /* ================= SETTINGS & DATA ================= */
 async function downloadBackup(){
   const path = await saveFileDialog({defaultPath:`klepsydra-backup-${todayStr()}.json`, filters:[{name:"Klepsydra backup", extensions:["json"]}]});
@@ -1794,6 +1837,7 @@ function vSettings(){
         h("button",{class:"btn danger", type:"button", onclick:resetVault},"Reset vault")),
       sec("About",
         h("div",{class:"brand"}, h("div",{class:"logo"},"K"), h("div",null, h("strong",null,"Klepsydra"), h("div",{class:"small muted"},"Version "+APP_VERSION+" · private Life OS"))),
+        h("button",{class:"btn sm", type:"button", onclick:() => checkUpdates(true)},"Check for updates"),
         h("p",{class:"small"}, "Everything is encrypted with AES-256-GCM in one SQLite file on this computer. Your master password and recovery code are stretched with Argon2id (64 MB, 3 passes). Klepsydra only goes online for two things: the leak check you start yourself (it sends a 5-character fingerprint piece, never a password) and sync if you turn it on (it uploads a locked copy that only your devices can open)."))));
 }
 function changeMaster(){

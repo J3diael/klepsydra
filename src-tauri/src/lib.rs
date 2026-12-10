@@ -164,6 +164,48 @@ fn local_set(state: State<AppState>, key: String, value: Option<String>) -> CmdR
     with(&state, |v| v.local_set(&key, value.as_deref()))
 }
 
+// ---------- updates ----------
+/// Reads the release manifest (latest.json).
+#[tauri::command]
+async fn update_check(url: String) -> CmdResult<String> {
+    if !url.starts_with("https://") { return Err("Bad update address.".into()); }
+    tauri::async_runtime::spawn_blocking(move || {
+        ureq::get(&url).set("User-Agent", "Klepsydra-app").timeout(std::time::Duration::from_secs(20)).call()
+            .map_err(|_| "Couldn't check for updates. Check your internet connection.".to_string())?
+            .into_string().map_err(|e| e.to_string())
+    }).await.map_err(|e| e.to_string())?
+}
+
+/// Windows: download the new installer, check its fingerprint, run it, and close
+/// Klepsydra so the installer can replace it (it reopens the app when done).
+#[cfg(desktop)]
+#[tauri::command]
+async fn update_install(app: tauri::AppHandle, url: String, sha256: String) -> CmdResult<()> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    if !url.starts_with("https://") { return Err("Bad update address.".into()); }
+    let path = std::env::temp_dir().join("Klepsydra-update-setup.exe");
+    let p2 = path.clone();
+    tauri::async_runtime::spawn_blocking(move || -> CmdResult<()> {
+        let resp = ureq::get(&url).set("User-Agent", "Klepsydra-app").timeout(std::time::Duration::from_secs(600)).call()
+            .map_err(|_| "Couldn't download the update.".to_string())?;
+        let mut bytes = Vec::new();
+        resp.into_reader().take(200 * 1024 * 1024).read_to_end(&mut bytes).map_err(|_| "The download was interrupted.".to_string())?;
+        let got = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect::<String>();
+        if !got.eq_ignore_ascii_case(sha256.trim()) { return Err("The downloaded update didn't match its fingerprint, so it wasn't installed.".into()); }
+        std::fs::write(&p2, &bytes).map_err(|e| e.to_string())?;
+        Ok(())
+    }).await.map_err(|e| e.to_string())??;
+    // Make sure the latest data is on disk before handing over to the installer.
+    if let Some(s) = app.try_state::<AppState>() { if let Ok(mut v) = s.0.lock() { v.lock(); } }
+    std::process::Command::new(&path).args(["/P", "/R"]).spawn().map_err(|e| format!("Couldn't start the installer: {e}"))?;
+    app.exit(0);
+    Ok(())
+}
+#[cfg(mobile)]
+#[tauri::command]
+async fn update_install() -> CmdResult<()> { Err("On phones, updates install from the downloaded APK.".into()) }
+
 /// Have I Been Pwned range lookup (k-anonymity). Takes only the first five
 /// hex characters of a SHA-1 fingerprint; the password itself never leaves.
 #[tauri::command]
@@ -214,6 +256,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_fs::init())
+        .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             app.manage(AppState(Mutex::new(Vault::new(dir.join("klepsydra.db")))));
@@ -226,7 +269,7 @@ pub fn run() {
             vault_status, vault_create, vault_unlock, vault_recover, vault_save, vault_lock,
             vault_change_password, vault_new_recovery_code, vault_export_backup, vault_restore_backup,
             vault_backup_text, vault_restore_text, vault_reset, breach_range,
-            sync_pull, sync_push, sync_join, local_get, local_set
+            sync_pull, sync_push, sync_join, local_get, local_set, update_check, update_install
         ])
         .run(tauri::generate_context!())
         .expect("error while running Klepsydra");

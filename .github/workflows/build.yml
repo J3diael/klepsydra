@@ -116,3 +116,21 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release upload "v$VERSION" "Klepsydra_${VERSION}_android.apk" --clobber --repo "$GITHUB_REPOSITORY"
+
+      - name: Publish update info (latest.json)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release download "v$VERSION" -p "*x64-setup.exe" -D dl --repo "$GITHUB_REPOSITORY" --clobber
+          EXE=$(ls dl/*x64-setup.exe | head -1)
+          APK="Klepsydra_${VERSION}_android.apk"
+          BASE="https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION"
+          EXE_NAME=$(basename "$EXE") EXE_SHA=$(sha256sum "$EXE" | cut -d' ' -f1) APK_SHA=$(sha256sum "$APK" | cut -d' ' -f1) \
+          NOTES="$(git log -1 --pretty=%s)" BASE="$BASE" APK="$APK" node -e '
+            const e = process.env;
+            const m = { version: e.VERSION, notes: e.NOTES, published: new Date().toISOString(),
+              windows: { url: `${e.BASE}/${e.EXE_NAME}`, sha256: e.EXE_SHA },
+              android: { url: `${e.BASE}/${e.APK}`, sha256: e.APK_SHA } };
+            require("fs").writeFileSync("latest.json", JSON.stringify(m, null, 2));'
+          cat latest.json
+          gh release upload "v$VERSION" latest.json --clobber --repo "$GITHUB_REPOSITORY"

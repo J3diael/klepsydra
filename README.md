@@ -25,6 +25,7 @@ Old HTML Jediael or My Vault backups go in through **Settings → Import from Je
 4. Klepsydra to-do features: lists, quick add, repeats, priority matrix, reminders (v0.4)
 5. Android app (v0.5): APK built by GitHub Actions. 
 6. Offline-first sync between devices (v0.6): end-to-end encrypted, through your own relay in `sync-server/` (a Vercel function with private Blob storage). The relay only stores locked data.
+7. In-app updates (v0.7): each release publishes `latest.json`; the apps check it and update with one click (Windows installs and reopens; Android downloads the APK).
 
 ## For developers
 
