@@ -71,6 +71,7 @@ pub enum VaultError {
     WrongSecret,
     WeakPassword,
     BadBackup,
+    OtherVault,
     Io(String),
 }
 
@@ -83,6 +84,7 @@ impl std::fmt::Display for VaultError {
             VaultError::WrongSecret => "wrong_secret".to_string(),
             VaultError::WeakPassword => "Use at least 12 characters.".to_string(),
             VaultError::BadBackup => "That file isn't a Klepsydra backup.".to_string(),
+            VaultError::OtherVault => "sync_other_vault".to_string(),
             VaultError::Io(e) => format!("Couldn't read or write the vault file: {e}"),
         };
         f.write_str(&s)
@@ -299,7 +301,56 @@ impl Vault {
         let data = B64.decode(&b.data).map_err(|_| VaultError::BadBackup)?;
         if data.len() < 13 { return Err(VaultError::BadBackup); }
         self.lock();
+        self.clear_local()?;
         self.write(Some(&b.header), Some(&data))
+    }
+
+    // ---------- sync ----------
+    /// A locked copy of `json` for the sync server: same format as a backup file.
+    pub fn sync_envelope(&self, json: &str) -> R<String> {
+        let b = Backup { app: APP.into(), format: FORMAT, kind: "sync".into(), header: self.header()?, data: B64.encode(self.encrypt_data(json)?) };
+        Ok(serde_json::to_string(&b)?)
+    }
+
+    /// Opens a locked copy from the sync server with this vault's key. If another
+    /// device changed the master password or recovery code, adopts that change.
+    pub fn sync_open(&self, raw: &[u8]) -> R<String> {
+        let dek = self.dek.as_ref().ok_or(VaultError::Locked)?;
+        let b: Backup = serde_json::from_slice(raw).map_err(|_| VaultError::BadBackup)?;
+        if b.app != APP || b.header.app != APP { return Err(VaultError::BadBackup); }
+        let blob = B64.decode(&b.data).map_err(|_| VaultError::BadBackup)?;
+        if blob.len() < 13 { return Err(VaultError::BadBackup); }
+        let plain = open(dek, &blob[..12], &blob[12..]).map_err(|_| VaultError::OtherVault)?;
+        // The data opened with our key, so it came from one of your devices: take its header too.
+        if serde_json::to_string(&self.header()?)? != serde_json::to_string(&b.header)? {
+            self.write(Some(&b.header), None)?;
+        }
+        String::from_utf8(plain.to_vec()).map_err(|_| VaultError::BadBackup)
+    }
+
+    /// Per-device notes (sync bookkeeping), encrypted with the vault key, never synced.
+    pub fn local_get(&self, key: &str) -> R<Option<String>> {
+        let dek = self.dek.as_ref().ok_or(VaultError::Locked)?;
+        match self.get(&format!("local:{key}"))? {
+            None => Ok(None),
+            Some(blob) if blob.len() >= 13 => {
+                let plain = open(dek, &blob[..12], &blob[12..])?;
+                Ok(Some(String::from_utf8(plain.to_vec()).map_err(|_| VaultError::BadBackup)?))
+            }
+            Some(_) => Ok(None),
+        }
+    }
+    pub fn local_set(&self, key: &str, value: Option<&str>) -> R<()> {
+        let c = self.conn()?;
+        match value {
+            None => { c.execute("DELETE FROM kv WHERE k = ?1", params![format!("local:{key}")])?; }
+            Some(v) => { let blob = self.encrypt_data(v)?; c.execute("INSERT OR REPLACE INTO kv (k, v) VALUES (?1, ?2)", params![format!("local:{key}"), blob])?; }
+        }
+        Ok(())
+    }
+    fn clear_local(&self) -> R<()> {
+        if self.path.exists() { self.conn()?.execute("DELETE FROM kv WHERE k LIKE 'local:%'", [])?; }
+        Ok(())
     }
 
     /// Replaces this vault with a backup file. Locks afterwards.
@@ -375,6 +426,35 @@ mod tests {
         // reset
         v.reset().unwrap();
         assert!(!v.exists());
+    }
+
+    #[test]
+    fn sync_round_trip() {
+        let (pa, pb) = (tmp("sync-a"), tmp("sync-b"));
+        let mut a = Vault::with_kdf(pa.clone(), fast());
+        a.create("correct horse battery", r#"{"n":1}"#).unwrap();
+        a.local_set("state", Some("etag-1")).unwrap();
+        assert_eq!(a.local_get("state").unwrap().as_deref(), Some("etag-1"));
+        let env = a.sync_envelope(r#"{"n":2}"#).unwrap();
+        // Second device joins from the envelope with the same password.
+        let mut b = Vault::with_kdf(pb.clone(), fast());
+        b.restore_json(env.as_bytes()).unwrap();
+        assert_eq!(b.unlock("correct horse battery").unwrap(), r#"{"n":2}"#);
+        // Password change on B travels to A with the next envelope.
+        b.change_password("correct horse battery", "new password here!!").unwrap();
+        let env2 = b.sync_envelope(r#"{"n":3}"#).unwrap();
+        assert_eq!(a.sync_open(env2.as_bytes()).unwrap(), r#"{"n":3}"#);
+        a.lock();
+        assert!(a.unlock("correct horse battery").is_err());
+        a.unlock("new password here!!").unwrap();
+        // A vault with a different key can't open it.
+        let mut c = Vault::with_kdf(tmp("sync-c"), fast());
+        c.create("another password!!", "{}").unwrap();
+        assert!(matches!(c.sync_open(env2.as_bytes()), Err(VaultError::OtherVault)));
+        // Restoring clears per-device notes.
+        a.restore_json(env2.as_bytes()).unwrap();
+        a.unlock("new password here!!").unwrap();
+        assert_eq!(a.local_get("state").unwrap(), None);
     }
 
     #[test]

@@ -4,6 +4,7 @@ import { open as openFileDialog, save as saveFileDialog } from "@tauri-apps/plug
 import { readTextFile, writeTextFile } from "@tauri-apps/plugin-fs";
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
 import "./style.css";
+import { version as APP_VERSION } from "../package.json";
 
 (() => {
 /* ================= constants ================= */
@@ -118,6 +119,7 @@ function save(){
   S.d.meta.updated = now();
   const json = JSON.stringify(S.d);
   saveChain = saveChain.then(() => api("vault_save", {data:json})).catch(e => toast("Couldn't save: " + (errText(e) || "unknown error")));
+  if (typeof scheduleSync === "function") scheduleSync();
   return saveChain;
 }
 function log(mod, act, name){
@@ -156,7 +158,7 @@ function lock(){
   clearTimeout(lockT); clearInterval(S.ui.clockT);
   if ($("dlg").open) $("dlg").close();
   const pending = saveChain;
-  S.key = false; S.d = null; S.ui = {};
+  S.key = false; S.d = null; S.ui = {}; clearTimeout(SY.timer); SY.status = "";
   pending.finally(() => api("vault_lock").catch(() => {}));
   $("main").replaceChildren(); $("side").replaceChildren();
   $("u-pw").value = ""; $("u-err").textContent = "";
@@ -202,6 +204,7 @@ $("f-unlock").addEventListener("submit", async e => {
   } catch (err) { $("u-err").textContent = errText(err) || "That's not the right master password."; }
   finally { $("u-btn").disabled = false; $("u-btn").textContent = "Unlock"; }
 });
+$("c-join").onclick = () => joinFromDevice();
 $("u-forgot").onclick = () => { $("f-recover").classList.remove("hidden"); $("rc-code").focus(); };
 $("rc-cancel").onclick = () => $("f-recover").classList.add("hidden");
 $("f-recover").addEventListener("submit", async e => {
@@ -247,12 +250,13 @@ function enterApp(){
   gate("app");
   prefs.name = S.d.profile.name; savePrefs();
   renderSide(); go(S.view || "dashboard"); bump();
+  if (syncCfg()) setTimeout(() => syncNow(), 300);
 }
 function renderSide(){
   $("side").replaceChildren(...[
     h("div",{class:"brand"}, h("div",{class:"logo"},"K"), h("strong",null,"Klepsydra")),
     VIEWS.map(([id,label,ic]) => h("button",{class:"nav", type:"button", "aria-current": S.view===id ? "page" : null, onclick:() => go(id)}, h("span",{class:"ic","aria-hidden":"true"},ic), label)),
-    h("div",{class:"foot"}, h("button",{class:"nav", type:"button", onclick:lock}, h("span",{class:"ic","aria-hidden":"true"},"🔒"), "Lock"))
+    h("div",{class:"foot"}, syncCfg() ? h("div",{id:"sync-st", class:"small muted", style:"padding:0 .75rem .4rem"}, SY.status) : null, h("button",{class:"nav", type:"button", onclick:lock}, h("span",{class:"ic","aria-hidden":"true"},"🔒"), "Lock"))
   ].flat());
 }
 function go(view, ui){
@@ -1115,7 +1119,7 @@ function vFocus(){
 /* ================= HABITS ================= */
 function streak(x){ let d = new Date(); if (!x.log[ymd(d)]) d = addDays(d,-1); let n = 0; while (x.log[ymd(d)]){ n++; d = addDays(d,-1); } return n; }
 function bestStreak(x){ const ds = Object.keys(x.log).sort(); let best = 0, cur = 0, prev = null; for (const s of ds){ cur = prev && ymd(addDays(parseYmd(prev),1)) === s ? cur+1 : 1; best = Math.max(best,cur); prev = s; } return best; }
-async function toggleHabit(x, day){ if (x.log[day]) delete x.log[day]; else { x.log[day] = 1; if (day === todayStr()) log("Habits","completed",x.name); } await save(); }
+async function toggleHabit(x, day){ x.updated = now(); if (x.log[day]) delete x.log[day]; else { x.log[day] = 1; if (day === todayStr()) log("Habits","completed",x.name); } await save(); }
 function vHabits(){
   const d = S.d, t = todayStr(), days = [...Array(7)].map((_,i) => ymd(addDays(new Date(), i-6)));
   const inp = h("input",{placeholder:"New habit, e.g. Read 10 pages", "aria-label":"New habit"});
@@ -1459,6 +1463,210 @@ async function runBreachCheck(){
   else toast(leaked ? `${leaked} password(s) found in leaks. Change those first.` : "Good news: none of your passwords appear in known leaks.");
 }
 
+/* ================= SYNC (offline first, end-to-end encrypted) ================= */
+// Each device keeps its full copy and works offline. When online, it downloads the
+// locked copy from your sync relay, merges item by item, and uploads the result.
+// The relay never sees your key: everything is sealed with the vault key first.
+const SYNC_DEFAULT = "https://klepsydra-sync.vercel.app";
+const SY = {busy:false, timer:null, again:false, last:0, status:"", applying:false};
+const syncCfg = () => (S.d && S.d.sync && S.d.sync.id) ? S.d.sync : null;
+const randHex = n => [...rand(n)].map(b => b.toString(16).padStart(2,"0")).join("");
+const b64url = u => b64(u).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");
+const syncCodeOf = c => `${c.server}#${c.id}.${c.token}`;
+function parseSyncCode(s){
+  const m = String(s||"").replace(/\s+/g,"").match(/^(https:\/\/[^#]+)#([0-9a-f]{32})\.([A-Za-z0-9_-]{32,})$/);
+  return m ? {server:m[1].replace(/\/+$/,""), id:m[2], token:m[3]} : null;
+}
+const syncErr = e => ({sync_offline:"Offline. Will sync when you're back online.", sync_unauthorized:"The sync server didn't accept this device's sync code.",
+  sync_other_vault:"That sync code belongs to a different vault.", sync_not_found:"Nothing has been synced with that code yet. Turn on sync on your other device first.",
+  wrong_secret:"That's not the master password for the synced vault."})[errText(e) || e] || errText(e) || "Sync failed.";
+
+// ---- merging ----
+const jsonEq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const normData = d => d ? JSON.stringify(Object.assign({}, d, {meta:Object.assign({}, d.meta, {updated:0})})) : "";
+const stamp = x => (x && (x.updated || x.doneAt || x.created || x.at || x.t)) || 0;
+function newer(y, z){
+  const w = stamp(z) > stamp(y) ? z : y, o = w === z ? y : z;
+  if (w.log && o.log && typeof w.log === "object" && !Array.isArray(w.log)) return Object.assign({}, w, {log:Object.assign({}, o.log, w.log)});
+  return w;
+}
+function mergeList(B, L, R){
+  const idx = a => new Map((a||[]).filter(x => x && x.id != null).map(x => [x.id, x]));
+  const b = idx(B), l = idx(L), r = idx(R), out = [], seen = new Set();
+  const pick = id => {
+    const x = b.get(id), y = l.get(id), z = r.get(id);
+    if (jsonEq(y, z)) return y;
+    if (!x) return !y ? z : !z ? y : newer(y, z);   // added on one or both sides
+    if (jsonEq(y, x)) return z;                      // only the other device changed (or deleted) it
+    if (jsonEq(z, x)) return y;                      // only this device changed (or deleted) it
+    if (!y) return z; if (!z) return y;              // an edit beats a delete
+    return newer(y, z);                              // both edited: the latest edit wins
+  };
+  for (const id of [...l.keys(), ...r.keys()]) if (!seen.has(id)){ seen.add(id); const v = pick(id); if (v) out.push(v); }
+  for (const x of (L||[])) if (!x || x.id == null) out.push(x);
+  return out;
+}
+function mergeObj(B, L, R){
+  const out = {};
+  for (const k of new Set([...Object.keys(L||{}), ...Object.keys(R||{})])){
+    const b = B?.[k], l = L?.[k], r = R?.[k];
+    const v = jsonEq(l, b) ? r : l;
+    if (v !== undefined) out[k] = v;
+  }
+  return out;
+}
+function mergeLog(L, R){
+  const key = e => `${e.t}|${e.mod}|${e.act}|${e.name}`, m = new Map();
+  for (const e of [...(L||[]), ...(R||[])]) if (e) m.set(key(e), e);
+  return [...m.values()].sort((a,b) => b.t - a.t).slice(0, 400);
+}
+function mergeData(B, L, R){
+  B = B || {}; const out = {};
+  for (const k of new Set([...Object.keys(L), ...Object.keys(R)])){
+    const b = B[k], l = L[k], r = R[k];
+    if (k === "log") out[k] = mergeLog(l, r);
+    else if (Array.isArray(l) || Array.isArray(r)) out[k] = mergeList(b, l, r);
+    else if (l && r && typeof l === "object" && typeof r === "object") out[k] = mergeObj(b, l, r);
+    else out[k] = jsonEq(l, b) ? r : (l === undefined ? r : l);
+  }
+  out.sync = L.sync;
+  out.meta = Object.assign({}, out.meta, {updated:Math.max(L.meta?.updated||0, R.meta?.updated||0)});
+  return out;
+}
+
+// ---- the sync loop ----
+function setSyncStatus(s){ SY.status = s; const el = $("sync-st"); if (el) el.textContent = s; }
+const uiBusy = () => $("dlg").open || (document.activeElement && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName) && document.activeElement.closest("#main") && document.activeElement.value);
+function scheduleSync(ms){ if (!syncCfg() || SY.applying) return; clearTimeout(SY.timer); SY.timer = setTimeout(() => syncNow(), ms ?? 4000); }
+async function syncNow(manual){
+  const c = syncCfg(); if (!c || !S.key) return;
+  if (SY.busy){ SY.again = true; return; }
+  SY.busy = true; setSyncStatus("Syncing…");
+  try {
+    await saveChain;
+    for (let tries = 0; tries < 4; tries++){
+      if (!S.key) return;
+      const st = JSON.parse((await api("local_get", {key:"sync"})) || "null") || {};
+      const pulled = await api("sync_pull", {server:c.server, id:c.id, token:c.token});
+      let next = S.d;
+      if (pulled && pulled.etag !== st.etag){
+        const remote = migrate(JSON.parse(pulled.data));
+        next = migrate(mergeData(st.base ? JSON.parse(st.base) : null, S.d, remote));
+        if (normData(next) !== normData(S.d)){
+          if (uiBusy()){ setSyncStatus("Changes from your other device are waiting…"); SY.again = true; return; }
+          next.sync = S.d.sync; S.d = next;
+          SY.applying = true;
+          try { await api("vault_save", {data:JSON.stringify(S.d)}); } finally { SY.applying = false; }
+          render(); renderSide();
+        }
+        if (normData(next) === normData(remote)){
+          await api("local_set", {key:"sync", value:JSON.stringify({etag:pulled.etag, base:JSON.stringify(remote)})});
+          SY.last = now(); setSyncStatus("Synced " + new Date().toLocaleTimeString([], {hour:"numeric", minute:"2-digit"})); return;
+        }
+      } else if (pulled && st.base && normData(JSON.parse(st.base)) === normData(S.d)){
+        SY.last = now(); setSyncStatus("Synced " + new Date().toLocaleTimeString([], {hour:"numeric", minute:"2-digit"})); return;
+      }
+      const snapshot = JSON.stringify(S.d);
+      const r = await api("sync_push", {server:c.server, id:c.id, token:c.token, data:snapshot, etag:pulled ? pulled.etag : null});
+      if (r.conflict) continue; // the other device synced first: pull, merge, try again
+      await api("local_set", {key:"sync", value:JSON.stringify({etag:r.etag, base:snapshot})});
+      SY.last = now(); setSyncStatus("Synced " + new Date().toLocaleTimeString([], {hour:"numeric", minute:"2-digit"})); return;
+    }
+    setSyncStatus("Sync is busy. Trying again soon.");
+  } catch (e) {
+    setSyncStatus(syncErr(e));
+    if (manual) toast(syncErr(e));
+  } finally {
+    SY.busy = false;
+    if (SY.again){ SY.again = false; scheduleSync(8000); }
+  }
+}
+setInterval(() => { if (S.key && !document.hidden) syncNow(); }, 60000);
+window.addEventListener("online", () => syncNow());
+document.addEventListener("visibilitychange", () => { if (!document.hidden) scheduleSync(500); });
+
+// ---- setup ----
+function showSyncCode(){
+  const c = syncCfg(); if (!c) return;
+  openDialog(close => h("div",null,
+    h("h2",null,"Your sync code"),
+    h("p",{class:"small"},"On your other device, open Klepsydra and choose \"Join from another device\". Paste this code and type your master password."),
+    h("div",{class:"card mono", style:"word-break:break-all;user-select:all;font-size:.85rem"}, syncCodeOf(c)),
+    h("p",{class:"hint"},"Send it to yourself any way you like (for example in a chat with yourself). The code alone can't open your data: it still needs your master password. Don't post it publicly."),
+    h("div",{class:"row", style:"margin-top:1rem"}, h("span",{class:"spacer"}),
+      h("button",{class:"btn", type:"button", onclick:() => copy(syncCodeOf(c), "Sync code")},"Copy code"),
+      h("button",{class:"btn primary", type:"button", onclick:close},"Done"))));
+}
+function turnOnSync(){
+  openDialog(close => {
+    const server = h("input",{value:SYNC_DEFAULT, required:true, inputmode:"url"}), err = h("div",{class:"err", role:"alert"});
+    const btn = h("button",{class:"btn primary", type:"submit"},"Turn on sync");
+    return h("form",{onsubmit: async e => {
+        e.preventDefault();
+        const s = server.value.trim().replace(/\/+$/,"");
+        if (!/^https:\/\/[^\s/]+/.test(s)) return err.textContent = "The server address must start with https://";
+        btn.disabled = true; btn.textContent = "Uploading…";
+        const before = S.d.sync;
+        S.d.sync = {server:s, id:randHex(16), token:b64url(rand(32)), since:now()};
+        try {
+          await api("local_set", {key:"sync", value:null});
+          const r = await api("sync_push", {server:s, id:S.d.sync.id, token:S.d.sync.token, data:JSON.stringify(S.d), etag:null});
+          if (r.conflict) throw "Sync couldn't start. Try again.";
+          log("Sync","enabled","Sync between devices"); await save();
+          await api("local_set", {key:"sync", value:JSON.stringify({etag:"", base:""})});
+          close(); render(); showSyncCode(); syncNow();
+        } catch (x) { S.d.sync = before; err.textContent = syncErr(x); btn.disabled = false; btn.textContent = "Turn on sync"; }
+      }},
+      h("h2",null,"Sync between devices"),
+      h("p",{class:"small"},"Klepsydra will keep working offline. When you're online it uploads a locked copy of your data to your own sync server and merges changes from your other devices. The server only ever holds locked data."),
+      field("Sync server", server, "Your Vercel sync relay. Leave as is unless you named it differently."), err,
+      h("div",{class:"row", style:"margin-top:1rem"}, h("span",{class:"spacer"}), h("button",{class:"btn", type:"button", onclick:close},"Cancel"), btn));
+  });
+}
+async function stopSync(){
+  if (!confirm("Stop syncing on this device? Your data stays here. Your other devices keep their own copies.")) return;
+  delete S.d.sync; log("Sync","disabled","Sync on this device");
+  await api("local_set", {key:"sync", value:null}).catch(() => {});
+  await save(); setSyncStatus(""); render(); renderSide();
+}
+function syncSection(sec){
+  const c = syncCfg();
+  if (!c) return sec("Sync between devices",
+    h("p",{class:"small", style:"margin-top:0"},"Use Klepsydra on your PC and phone with the same data. It still works offline and catches up when you're back online. Everything is locked before it leaves this device."),
+    h("button",{class:"btn primary", type:"button", onclick:turnOnSync},"Turn on sync"),
+    h("p",{class:"hint"},"Already syncing on another device? Lock Klepsydra here, reset or use a new install, and choose \"Join from another device\"."));
+  return sec("Sync between devices",
+    h("p",{class:"small", style:"margin-top:0"}, h("span",{id:"sync-st"}, SY.status || "Sync is on."), " ", h("span",{class:"muted"},"Server: "+c.server.replace(/^https:\/\//,""))),
+    h("div",{class:"row"},
+      h("button",{class:"btn primary", type:"button", onclick:() => syncNow(true)},"Sync now"),
+      h("button",{class:"btn", type:"button", onclick:showSyncCode},"Show sync code"),
+      h("button",{class:"btn ghost", type:"button", onclick:stopSync},"Stop syncing here")));
+}
+function joinFromDevice(){
+  openDialog(close => {
+    const code = h("textarea",{rows:3, required:true, placeholder:"https://…#…", "aria-label":"Sync code", style:"font-family:var(--mono, monospace);font-size:.85rem"});
+    const pw = h("input",{type:"password", required:true, autocomplete:"current-password"}), err = h("div",{class:"err", role:"alert"});
+    const btn = h("button",{class:"btn primary", type:"submit"},"Join");
+    return h("form",{autocomplete:"off", onsubmit: async e => {
+        e.preventDefault();
+        const c = parseSyncCode(code.value);
+        if (!c) return err.textContent = "That doesn't look like a sync code. Copy it again from Settings → Sync on your other device.";
+        btn.disabled = true; btn.textContent = "Downloading…"; err.textContent = "";
+        try {
+          S.d = migrate(JSON.parse(await api("sync_join", {server:c.server, id:c.id, token:c.token, password:pw.value})));
+          S.d.sync = Object.assign({}, S.d.sync, c);
+          S.key = true; pw.value = "";
+          close(); enterApp(); toast("Joined. This device now syncs with your other one."); syncNow();
+        } catch (x) { S.d = null; err.textContent = syncErr(x); btn.disabled = false; btn.textContent = "Join"; }
+      }},
+      h("h2",null,"Join from another device"),
+      h("p",{class:"small"},"On the device that already has your data, open Settings → Sync between devices → Show sync code. Paste it here."),
+      field("Sync code", code), field("Master password", pw, "The master password you use on that device."), err,
+      h("p",{class:"hint"},"This replaces anything already on this device with your synced vault."),
+      h("div",{class:"row", style:"margin-top:1rem"}, h("span",{class:"spacer"}), h("button",{class:"btn", type:"button", onclick:close},"Cancel"), btn));
+  });
+}
+
 /* ================= SETTINGS & DATA ================= */
 async function downloadBackup(){
   const path = await saveFileDialog({defaultPath:`klepsydra-backup-${todayStr()}.json`, filters:[{name:"Klepsydra backup", extensions:["json"]}]});
@@ -1565,6 +1773,7 @@ function vSettings(){
         h("div",{class:"row", style:"margin-top:1rem"},
           h("button",{class:"btn", type:"button", onclick:changeMaster},"Change master password"),
           h("button",{class:"btn", type:"button", onclick:newCode},"Make a new recovery code"))),
+      syncSection(sec),
       sec("Backup & data",
         h("p",{class:"small", style:"margin-top:0"}, "Your data lives in one encrypted file on this computer. If the computer breaks or is lost, only a backup can bring it back. Backups are encrypted, so Google Drive or a USB stick is fine."),
         h("p",{class:"small "+(lb ? "muted" : ""), style: lb ? "" : "color:var(--danger)"}, lb ? "Last backup: "+fmtTime(lb) : "No backup yet."),
@@ -1583,8 +1792,8 @@ function vSettings(){
         h("p",{class:"small", style:"margin-top:0"},"Erase everything in Klepsydra on this computer and start over. Backup files you saved are not touched."),
         h("button",{class:"btn danger", type:"button", onclick:resetVault},"Reset vault")),
       sec("About",
-        h("div",{class:"brand"}, h("div",{class:"logo"},"K"), h("div",null, h("strong",null,"Klepsydra"), h("div",{class:"small muted"},"Version 0.3.0 · private Life OS"))),
-        h("p",{class:"small"}, "Everything is encrypted with AES-256-GCM in one SQLite file on this computer. Your master password and recovery code are stretched with Argon2id (64 MB, 3 passes). The app has no internet access except the leak check you start yourself, which sends only a 5-character fingerprint piece, never a password."))));
+        h("div",{class:"brand"}, h("div",{class:"logo"},"K"), h("div",null, h("strong",null,"Klepsydra"), h("div",{class:"small muted"},"Version "+APP_VERSION+" · private Life OS"))),
+        h("p",{class:"small"}, "Everything is encrypted with AES-256-GCM in one SQLite file on this computer. Your master password and recovery code are stretched with Argon2id (64 MB, 3 passes). Klepsydra only goes online for two things: the leak check you start yourself (it sends a 5-character fingerprint piece, never a password) and sync if you turn it on (it uploads a locked copy that only your devices can open)."))));
 }
 function changeMaster(){
   openDialog(close => {

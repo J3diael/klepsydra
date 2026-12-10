@@ -1,0 +1,8 @@
+{
+  "name": "klepsydra-sync",
+  "private": true,
+  "type": "module",
+  "description": "Klepsydra sync relay. Stores only end-to-end encrypted vault copies.",
+  "dependencies": { "@vercel/blob": "2.9.0" },
+  "engines": { "node": "22.x" }
+}

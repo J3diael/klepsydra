@@ -89,6 +89,81 @@ fn vault_reset(state: State<AppState>) -> CmdResult<()> {
     with(&state, |v| v.reset())
 }
 
+// ---------- sync (through your own relay; it only ever sees locked data) ----------
+#[derive(serde::Serialize)]
+struct Pulled { etag: String, data: String }
+#[derive(serde::Serialize)]
+struct Pushed { conflict: bool, etag: String }
+
+fn sync_url(server: &str, id: &str) -> CmdResult<String> {
+    if !server.starts_with("https://") || !id.chars().all(|c| c.is_ascii_hexdigit()) || id.len() != 32 {
+        return Err("Sync isn't set up correctly.".into());
+    }
+    Ok(format!("{}/api/v?id={}", server.trim_end_matches('/'), id))
+}
+fn offline() -> String { "sync_offline".into() }
+
+/// GET the locked copy. Ok(None) = nothing uploaded yet.
+fn http_get(url: String, token: String) -> CmdResult<Option<(String, String)>> {
+    match ureq::get(&url).set("Authorization", &format!("Bearer {token}")).timeout(std::time::Duration::from_secs(30)).call() {
+        Ok(r) => { let etag = r.header("etag").unwrap_or("").to_string(); Ok(Some((etag, r.into_string().map_err(|_| offline())?))) }
+        Err(ureq::Error::Status(404, _)) => Ok(None),
+        Err(ureq::Error::Status(401, _)) => Err("sync_unauthorized".into()),
+        Err(ureq::Error::Status(code, _)) => Err(format!("The sync server answered {code}.")),
+        Err(_) => Err(offline()),
+    }
+}
+
+#[tauri::command]
+async fn sync_pull(state: State<'_, AppState>, server: String, id: String, token: String) -> CmdResult<Option<Pulled>> {
+    let url = sync_url(&server, &id)?;
+    let got = tauri::async_runtime::spawn_blocking(move || http_get(url, token)).await.map_err(|e| e.to_string())??;
+    match got {
+        None => Ok(None),
+        Some((etag, body)) => Ok(Some(Pulled { etag, data: with(&state, |v| v.sync_open(body.as_bytes()))? })),
+    }
+}
+
+#[tauri::command]
+async fn sync_push(state: State<'_, AppState>, server: String, id: String, token: String, data: String, etag: Option<String>) -> CmdResult<Pushed> {
+    let url = sync_url(&server, &id)?;
+    let body = with(&state, |v| v.sync_envelope(&data))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut req = ureq::put(&url).set("Authorization", &format!("Bearer {token}")).set("Content-Type", "application/json")
+            .timeout(std::time::Duration::from_secs(60));
+        req = match etag.as_deref() { Some(e) if !e.is_empty() => req.set("If-Match", e), _ => req.set("If-None-Match", "*") };
+        match req.send_string(&body) {
+            Ok(r) => {
+                let v: serde_json::Value = serde_json::from_str(&r.into_string().map_err(|_| offline())?).map_err(|_| offline())?;
+                Ok(Pushed { conflict: false, etag: v["etag"].as_str().unwrap_or("").to_string() })
+            }
+            Err(ureq::Error::Status(412, _)) => Ok(Pushed { conflict: true, etag: String::new() }),
+            Err(ureq::Error::Status(401, _)) => Err("sync_unauthorized".into()),
+            Err(ureq::Error::Status(code, _)) => Err(format!("The sync server answered {code}.")),
+            Err(_) => Err(offline()),
+        }
+    }).await.map_err(|e| e.to_string())?
+}
+
+/// A new device joins: download the locked copy, keep it as this device's vault, unlock.
+#[tauri::command]
+async fn sync_join(state: State<'_, AppState>, server: String, id: String, token: String, password: String) -> CmdResult<String> {
+    let url = sync_url(&server, &id)?;
+    let got = tauri::async_runtime::spawn_blocking(move || http_get(url, token)).await.map_err(|e| e.to_string())??;
+    let (_, body) = got.ok_or_else(|| "sync_not_found".to_string())?;
+    with(&state, |v| { v.restore_json(body.as_bytes())?; v.unlock(&password) })
+}
+
+#[tauri::command]
+fn local_get(state: State<AppState>, key: String) -> CmdResult<Option<String>> {
+    with(&state, |v| v.local_get(&key))
+}
+
+#[tauri::command]
+fn local_set(state: State<AppState>, key: String, value: Option<String>) -> CmdResult<()> {
+    with(&state, |v| v.local_set(&key, value.as_deref()))
+}
+
 /// Have I Been Pwned range lookup (k-anonymity). Takes only the first five
 /// hex characters of a SHA-1 fingerprint; the password itself never leaves.
 #[tauri::command]
@@ -150,7 +225,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             vault_status, vault_create, vault_unlock, vault_recover, vault_save, vault_lock,
             vault_change_password, vault_new_recovery_code, vault_export_backup, vault_restore_backup,
-            vault_backup_text, vault_restore_text, vault_reset, breach_range
+            vault_backup_text, vault_restore_text, vault_reset, breach_range,
+            sync_pull, sync_push, sync_join, local_get, local_set
         ])
         .run(tauri::generate_context!())
         .expect("error while running Klepsydra");
