@@ -113,7 +113,6 @@ jobs:
           rm -f ks.jks
 
       - name: Add the APK to the release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v${{ env.VERSION }}
-          files: Klepsydra_${{ env.VERSION }}_android.apk
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "v$VERSION" "Klepsydra_${VERSION}_android.apk" --clobber --repo "$GITHUB_REPOSITORY"
