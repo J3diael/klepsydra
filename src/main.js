@@ -5,6 +5,7 @@ import { readTextFile, writeTextFile } from "@tauri-apps/plugin-fs";
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
 import "./style.css";
 import { version as APP_VERSION } from "../package.json";
+if (/Android/i.test(navigator.userAgent)) document.documentElement.classList.add("android");
 
 (() => {
 /* ================= constants ================= */

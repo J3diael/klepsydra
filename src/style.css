@@ -142,6 +142,11 @@ input[type=range]{width:100%;accent-color:var(--accent)}
 .meter{height:8px;border-radius:999px;background:var(--chip);overflow:hidden}
 .meter > i{display:block;height:100%;border-radius:999px;transition:width .2s}
 
+/* phones draw under the status bar and gesture bar: keep content clear of them */
+:root{--sat:env(safe-area-inset-top,0px);--sab:env(safe-area-inset-bottom,0px)}
+html.android{--sat:max(env(safe-area-inset-top,0px),32px);--sab:max(env(safe-area-inset-bottom,0px),18px)}
+body{padding-top:var(--sat)}
+dialog{max-height:calc(100dvh - 2rem - var(--sat) - var(--sab)) !important;transform:translateY(calc((var(--sat) - var(--sab)) / 2))}
 /* dialog */
 dialog{border:1px solid var(--line);border-radius:14px;background:var(--panel);color:var(--ink);padding:1.25rem;width:min(560px,calc(100% - 2rem));max-height:calc(100vh - 2rem);overflow:auto}
 dialog::backdrop{background:rgba(0,0,0,.45)}
@@ -157,7 +162,9 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
 @media (max-width: 760px){
   .app{grid-template-columns:1fr}
   .side{position:fixed;bottom:0;left:0;right:0;top:auto;height:auto;flex-direction:row;overflow-x:auto;border-right:0;border-top:1px solid var(--line);padding:.35rem;z-index:20;gap:.1rem}
-  .side .brand,.side .foot{display:none}
+  .side .brand{display:none}
+  .side .foot{display:contents}
+  .side .foot #sync-st{display:none}
   .nav{flex-direction:column;gap:.05rem;font-size:.68rem;padding:.35rem .5rem;width:auto;flex:none}
   .nav .ic{font-size:1.1rem}
   .main{padding:1rem 1rem 6rem}
@@ -168,7 +175,9 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
   .cal .day{min-height:3.6rem;padding:.15rem}
   .g4{grid-template-columns:repeat(2,minmax(0,1fr))}
   .stat .n{font-size:1.25rem}
-  .toast{bottom:5.5rem}
+  .toast{bottom:calc(5.5rem + var(--sab))}
+  .side{padding-bottom:calc(.35rem + var(--sab))}
+  .main{padding-bottom:calc(6rem + var(--sab))}
   .ev{font-size:.62rem}
 }
 @media (min-width: 761px){ .backbtn{display:none !important} }
