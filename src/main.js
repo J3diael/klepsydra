@@ -1468,7 +1468,7 @@ async function runBreachCheck(){
 // Each device keeps its full copy and works offline. When online, it downloads the
 // locked copy from your sync relay, merges item by item, and uploads the result.
 // The relay never sees your key: everything is sealed with the vault key first.
-const SYNC_DEFAULT = "https://klepsydra-sync.vercel.app";
+const SYNC_DEFAULT = "https://klepsydra-sync-server.vercel.app";
 const SY = {busy:false, timer:null, again:false, last:0, status:"", applying:false};
 const syncCfg = () => (S.d && S.d.sync && S.d.sync.id) ? S.d.sync : null;
 const randHex = n => [...rand(n)].map(b => b.toString(16).padStart(2,"0")).join("");
