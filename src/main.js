@@ -1635,8 +1635,10 @@ function syncSection(sec){
   const c = syncCfg();
   if (!c) return sec("Sync between devices",
     h("p",{class:"small", style:"margin-top:0"},"Use Klepsydra on your PC and phone with the same data. It still works offline and catches up when you're back online. Everything is locked before it leaves this device."),
-    h("button",{class:"btn primary", type:"button", onclick:turnOnSync},"Turn on sync"),
-    h("p",{class:"hint"},"Already syncing on another device? Lock Klepsydra here, reset or use a new install, and choose \"Join from another device\"."));
+    h("div",{class:"row"},
+      h("button",{class:"btn primary", type:"button", onclick:turnOnSync},"Turn on sync"),
+      h("button",{class:"btn", type:"button", onclick:joinFromDevice},"Join another device")),
+    h("p",{class:"hint"},"Turn on sync on your main device first. On the others, use Join another device: what's already here is merged in, nothing is lost."));
   return sec("Sync between devices",
     h("p",{class:"small", style:"margin-top:0"}, h("span",{id:"sync-st"}, SY.status || "Sync is on."), " ", h("span",{class:"muted"},"Server: "+c.server.replace(/^https:\/\//,""))),
     h("div",{class:"row"},
@@ -1655,16 +1657,20 @@ function joinFromDevice(){
         if (!c) return err.textContent = "That doesn't look like a sync code. Copy it again from Settings → Sync on your other device.";
         btn.disabled = true; btn.textContent = "Downloading…"; err.textContent = "";
         try {
+          const mine = S.key && S.d ? JSON.parse(JSON.stringify(S.d)) : null;
+          await saveChain;
           S.d = migrate(JSON.parse(await api("sync_join", {server:c.server, id:c.id, token:c.token, password:pw.value})));
-          S.d.sync = Object.assign({}, S.d.sync, c);
           S.key = true; pw.value = "";
-          close(); enterApp(); toast("Joined. This device now syncs with your other one."); syncNow();
-        } catch (x) { S.d = null; err.textContent = syncErr(x); btn.disabled = false; btn.textContent = "Join"; }
+          if (mine){ delete mine.sync; S.d = migrate(mergeData(null, S.d, mine)); log("Sync","joined","Merged this device into the synced vault"); }
+          S.d.sync = Object.assign({}, S.d.sync, c);
+          await api("vault_save", {data:JSON.stringify(S.d)});
+          close(); enterApp(); toast(mine ? "Joined. Your data from both devices is now together." : "Joined. This device now syncs with your other one."); syncNow();
+        } catch (x) { if (!S.key) S.d = null; err.textContent = syncErr(x); btn.disabled = false; btn.textContent = "Join"; }
       }},
       h("h2",null,"Join from another device"),
       h("p",{class:"small"},"On the device that already has your data, open Settings → Sync between devices → Show sync code. Paste it here."),
       field("Sync code", code), field("Master password", pw, "The master password you use on that device."), err,
-      h("p",{class:"hint"},"This replaces anything already on this device with your synced vault."),
+      h("p",{class:"hint"}, S.key ? "Anything already on this device is merged in. From now on, this device uses the master password of the synced vault." : "This device will use the synced vault and its master password."),
       h("div",{class:"row", style:"margin-top:1rem"}, h("span",{class:"spacer"}), h("button",{class:"btn", type:"button", onclick:close},"Cancel"), btn));
   });
 }

@@ -151,7 +151,7 @@ async fn sync_join(state: State<'_, AppState>, server: String, id: String, token
     let url = sync_url(&server, &id)?;
     let got = tauri::async_runtime::spawn_blocking(move || http_get(url, token)).await.map_err(|e| e.to_string())??;
     let (_, body) = got.ok_or_else(|| "sync_not_found".to_string())?;
-    with(&state, |v| { v.restore_json(body.as_bytes())?; v.unlock(&password) })
+    with(&state, |v| v.join_json(body.as_bytes(), &password))
 }
 
 #[tauri::command]

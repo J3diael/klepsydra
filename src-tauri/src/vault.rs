@@ -328,6 +328,16 @@ impl Vault {
         String::from_utf8(plain.to_vec()).map_err(|_| VaultError::BadBackup)
     }
 
+    /// Joins a synced vault: checks the password against the downloaded copy first,
+    /// so a wrong password never replaces what's on this device.
+    pub fn join_json(&mut self, raw: &[u8], password: &str) -> R<String> {
+        let b: Backup = serde_json::from_slice(raw).map_err(|_| VaultError::BadBackup)?;
+        if b.app != APP || b.header.app != APP { return Err(VaultError::BadBackup); }
+        unwrap(&b.header.pw, password, &b.header.kdf)?;
+        self.restore_json(raw)?;
+        self.unlock(password)
+    }
+
     /// Per-device notes (sync bookkeeping), encrypted with the vault key, never synced.
     pub fn local_get(&self, key: &str) -> R<Option<String>> {
         let dek = self.dek.as_ref().ok_or(VaultError::Locked)?;
@@ -451,6 +461,13 @@ mod tests {
         let mut c = Vault::with_kdf(tmp("sync-c"), fast());
         c.create("another password!!", "{}").unwrap();
         assert!(matches!(c.sync_open(env2.as_bytes()), Err(VaultError::OtherVault)));
+        // Joining with a wrong password leaves this device untouched.
+        let pd = tmp("sync-d");
+        let mut d = Vault::with_kdf(pd, fast());
+        d.create("phone password!!", r#"{"phone":1}"#).unwrap();
+        assert!(d.join_json(env2.as_bytes(), "nope nope nope").is_err());
+        assert_eq!(d.unlock("phone password!!").unwrap(), r#"{"phone":1}"#);
+        assert_eq!(d.join_json(env2.as_bytes(), "new password here!!").unwrap(), r#"{"n":3}"#);
         // Restoring clears per-device notes.
         a.restore_json(env2.as_bytes()).unwrap();
         a.unlock("new password here!!").unwrap();
