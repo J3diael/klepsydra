@@ -1,4 +1,5 @@
 # One line per version, shown in the app's "Update available" banner.
+0.8.1: Fingerprint unlock is offered right after you log in, the top bar stays the same size, and Habits is redesigned with a Monday to Saturday week and counters (like 8 glasses of water).
 0.8.0: Unlock with your fingerprint (phone) or Windows Hello (PC), a new menu you can open and collapse, cleaner icons, and real app logos like Spotify and Claude.
 0.7.1: Join another device from Settings without resetting it (your data is merged in), and steadier sync.
 0.7.0: One-click updates on PC and phone, and sync uses your own server address.

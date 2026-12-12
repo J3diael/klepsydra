@@ -6,7 +6,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
 import "./style.css";
 import { version as APP_VERSION } from "../package.json";
-import { biometricCipher } from "@tauri-apps/plugin-biometric";
+import { biometricCipher, checkStatus as bioStatus } from "@tauri-apps/plugin-biometric";
 import { svgIcon } from "./icons.js";
 import { BRANDS, TILES } from "./brands.js";
 if (/Android/i.test(navigator.userAgent)) document.documentElement.classList.add("android");
@@ -217,7 +217,7 @@ $("f-unlock").addEventListener("submit", async e => {
     S.d = migrate(JSON.parse(await api("vault_unlock", {password:$("u-pw").value})));
     S.key = true;
     $("u-pw").value = ""; $("u-err").textContent = "";
-    enterApp();
+    enterApp(); offerQuick();
   } catch (err) { $("u-err").textContent = errText(err) || "That's not the right master password."; }
   finally { $("u-btn").disabled = false; $("u-btn").textContent = "Unlock"; }
 });
@@ -248,11 +248,15 @@ const BIO_LS = "klepsydra.bio";   // the device key, sealed by the phone's finge
 const QK = {kind:"none", available:false, on:false, pending:false, busy:false};
 async function quickRefresh(){
   try { Object.assign(QK, await api("quick_status")); } catch {}
-  if (QK.kind === "android" && !lsGet(BIO_LS)) QK.on = false;
+  if (QK.kind === "android"){
+    if (!lsGet(BIO_LS)) QK.on = false;
+    try { const st = await bioStatus(); QK.available = !!st.isAvailable; QK.why = st.isAvailable ? "" : (st.errorCode === "biometryNotEnrolled" ? "Add a fingerprint in your phone's Settings → Security first." : (st.error || "This phone's fingerprint sensor isn't available.")); }
+    catch (e) { QK.available = true; QK.why = ""; }
+  }
   return QK;
 }
 const quickName = () => QK.kind === "windows" ? "Windows Hello" : "fingerprint";
-const isCancel = err => /cancel|user_?cancel|negative|dismiss/i.test(String(err?.code || "") + " " + String(err?.message ?? err));
+const isCancel = err => /^(userCancel|appCancel|systemCancel|userFallback|quick_cancelled)$/.test(String(err?.code || err?.message || err || "")) || /^quick_cancelled$|user cancel/i.test(String(err?.message ?? err));
 async function quickOff(){ try { await api("quick_disable"); } catch {} lsDel(BIO_LS); QK.on = false; }
 async function quickUnlock(){
   if (QK.busy || S.key) return;
@@ -286,9 +290,30 @@ async function quickEnable(){
     toast(`${QK.kind === "windows" ? "Windows Hello" : "Fingerprint"} unlock is on.`);
   } catch (err) {
     await quickOff();
-    if (!isCancel(err)) toast("Couldn't turn it on: " + (errText(err) || "unknown error"));
+    if (!isCancel(err)) quickErr(err);
   }
-  render();
+  if (S.key) render();
+}
+function quickErr(err){
+  const m = String(err?.message ?? err ?? "unknown error");
+  openDialog(close => h("div",null, h("h2",null, `${QK.kind === "windows" ? "Windows Hello" : "Fingerprint"} didn't turn on`),
+    h("p",null, "Your phone or PC said: ", h("span",{class:"mono small"}, m + (err?.code ? ` (${err.code})` : ""))),
+    h("p",{class:"small muted"}, QK.kind === "windows" ? "Check that Windows Hello is set up in Windows Settings → Accounts → Sign-in options, then try again." : "Check that a fingerprint is added in your phone's Settings → Security, then try again. If it keeps failing, send me a screenshot of this message."),
+    h("div",{class:"row", style:"justify-content:flex-end"}, h("button",{class:"btn primary", type:"button", onclick:close},"OK"))));
+}
+// Right after a password unlock, offer fingerprint once (until they say not now).
+function offerQuick(){
+  quickRefresh().then(q => {
+    if (!S.key || q.kind === "none" || !q.available || q.on || prefs.quickNo || $("dlg").open) return;
+    const win = q.kind === "windows";
+    openDialog(close => h("div",null,
+      h("div",{class:"row", style:"gap:.75rem;margin-bottom:.5rem"}, icon(win ? "hello" : "fingerprint", 32), h("h2",{style:"margin:0"}, win ? "Unlock with Windows Hello?" : "Unlock with your fingerprint?")),
+      h("p",null, win ? "Next time, use your fingerprint, face or Windows PIN instead of typing your master password." : "Next time, just touch the fingerprint sensor instead of typing your master password."),
+      h("p",{class:"small muted"}, "Your master password still works, and you can change this in Settings → Security."),
+      h("div",{class:"row", style:"justify-content:flex-end;margin-top:.75rem"},
+        h("button",{class:"btn ghost", type:"button", onclick:() => { prefs.quickNo = true; savePrefs(); close(); }},"Not now"),
+        h("button",{class:"btn primary", type:"button", onclick:() => { close(); quickEnable(); }},"Turn on"))));
+  });
 }
 async function quickDisable(){
   await quickOff(); log("Security","turned off", (QK.kind === "windows" ? "Windows Hello" : "Fingerprint")+" unlock"); await save();
@@ -297,13 +322,13 @@ async function quickDisable(){
 function quickRow(){
   if (QK.kind === "none") return null;
   const win = QK.kind === "windows", name = win ? "Windows Hello" : "fingerprint";
-  const hint = win
+  const hint = !win && !QK.available ? (QK.why || "This phone's fingerprint sensor isn't available.") : win
     ? (QK.available ? "Use your fingerprint, face or Windows PIN instead of typing the master password." : "Set up Windows Hello first: Windows Settings → Accounts → Sign-in options. Then come back here.")
     : "Use your fingerprint instead of typing the master password. If you add or change a fingerprint on your phone, turn this on again.";
   return h("div",{style:"margin-top:.9rem"},
     h("div",{class:"row"}, icon(win ? "hello" : "fingerprint"), h("span",{class:"grow", style:"font-weight:600"}, `Unlock with ${name}`),
       QK.on ? h("button",{class:"btn sm", type:"button", onclick:quickDisable},"Turn off")
-            : h("button",{class:"btn sm primary", type:"button", disabled: win && !QK.available ? true : null, onclick:quickEnable},"Turn on")),
+            : h("button",{class:"btn sm primary", type:"button", disabled: !QK.available ? true : null, onclick:quickEnable},"Turn on")),
     h("div",{class:"hint"}, QK.on ? `On. ${hint}` : hint));
 }
 
@@ -477,7 +502,7 @@ function vDashboard(){
   const monthInc = d.income.filter(i => i.currency===cur && i.date?.startsWith(ym)).reduce((s,i)=>s+i.amount,0);
   const monthSpent = d.expenses.filter(x => x.currency===cur && x.date?.startsWith(ym)).reduce((s,x)=>s+x.amount,0);
   const focusToday = d.focus.filter(f => ymd(new Date(f.at)) === t).reduce((a,f)=>a+f.mins,0);
-  const habitsDone = d.habits.filter(x => x.log[t]).length;
+  const habitsDone = d.habits.filter(x => hDone(x, t)).length;
   const activeSubs = d.subs.filter(s => s.active !== false);
   const subsMonthly = activeSubs.filter(s => s.currency===cur).reduce((a,s)=>a+perMonth(s),0);
   const renewals = activeSubs.filter(s => daysUntil(s.next) <= 7).sort((a,b) => a.next.localeCompare(b.next));
@@ -528,8 +553,8 @@ function vDashboard(){
           h("button",{class:"btn sm", type:"button", onclick:() => copy(l.pw,"Password")},"Copy password")))) : h("p",{class:"muted"},"No logins yet.")),
       h("div",{class:"card"}, h("h2",null,"Habits today"),
         d.habits.length ? h("ul",{class:"list"}, d.habits.map(x => h("li",{class:"li"},
-          h("input",{type:"checkbox", checked:!!x.log[t], "aria-label":x.name, onchange: async () => { await toggleHabit(x,t); render(); }}),
-          h("div",{class:"grow"}, h("div",{class:"name"}, x.name), h("div",{class:"meta"}, `🔥 ${streak(x)} day streak`))))) : h("p",{class:"muted"},"No habits yet."),
+          h("button",{class:"hbig sm", type:"button", disabled: isRest(t) ? true : null, "aria-label":x.name, onclick: async () => { await tapHabit(x,t); render(); }}, ring(x, t, 30)),
+          h("div",{class:"grow"}, h("div",{class:"name"}, x.name), h("div",{class:"meta"}, `🔥 ${streak(x)} day streak`, hGoal(x) > 1 ? ` · ${hCount(x,t)}/${hGoal(x)} today` : ""))))) : h("p",{class:"muted"},"No habits yet."),
         h("button",{class:"btn sm", type:"button", onclick:() => go("habits")}, d.habits.length ? "Open habits" : "+ Habit")),
       h("div",{class:"card"}, h("h2",null,"Renewals this week"),
         renewals.length ? h("ul",{class:"list"}, renewals.map(s => h("li",{class:"li"}, h("div",{class:"grow"}, h("div",{class:"name"}, s.name), h("div",{class:"meta", style: daysUntil(s.next) <= 1 ? "color:var(--danger)" : ""}, dueLabel(s.next))),
@@ -1257,32 +1282,101 @@ function vFocus(){
 }
 
 /* ================= HABITS ================= */
-function streak(x){ let d = new Date(); if (!x.log[ymd(d)]) d = addDays(d,-1); let n = 0; while (x.log[ymd(d)]){ n++; d = addDays(d,-1); } return n; }
-function bestStreak(x){ const ds = Object.keys(x.log).sort(); let best = 0, cur = 0, prev = null; for (const s of ds){ cur = prev && ymd(addDays(parseYmd(prev),1)) === s ? cur+1 : 1; best = Math.max(best,cur); prev = s; } return best; }
-async function toggleHabit(x, day){ x.updated = now(); if (x.log[day]) delete x.log[day]; else { x.log[day] = 1; if (day === todayStr()) log("Habits","completed",x.name); } await save(); }
+// Week runs Monday to Saturday by default (Sunday is a rest day that never breaks a streak).
+const habitWeek = () => S.d.settings.habitWeek === 7 ? 7 : 6;
+const isRest = day => habitWeek() === 6 && parseYmd(day).getDay() === 0;
+const hGoal = x => Math.max(1, +x.goal || 1);
+const hCount = (x, day) => +x.log[day] || 0;           // older entries store 1
+const hDone = (x, day) => hCount(x, day) >= hGoal(x);
+const mondayOf = d => { const x = new Date(d); x.setHours(0,0,0,0); x.setDate(x.getDate() - (x.getDay()+6)%7); return x; };
+function streak(x){
+  let d = new Date(); const t = ymd(d);
+  if (isRest(t) || !hDone(x, t)) d = addDays(d, -1);
+  let n = 0;
+  for (let i = 0; i < 4000; i++, d = addDays(d, -1)){ const s = ymd(d); if (isRest(s)) continue; if (!hDone(x, s)) break; n++; }
+  return n;
+}
+function bestStreak(x){
+  const ds = Object.keys(x.log).filter(s => hDone(x, s)).sort(); if (!ds.length) return 0;
+  let best = 0, cur = 0; const t = todayStr();
+  for (let d = parseYmd(ds[0]); ymd(d) <= t; d = addDays(d, 1)){ const s = ymd(d); if (isRest(s)) continue; if (hDone(x, s)){ cur++; best = Math.max(best, cur); } else if (s !== t) cur = 0; }
+  return best;
+}
+async function setHabit(x, day, n){
+  const was = hDone(x, day);
+  n = Math.max(0, Math.min(hGoal(x), n)); x.updated = now();
+  if (n) x.log[day] = n; else delete x.log[day];
+  if (!was && hDone(x, day) && day === todayStr()) log("Habits","completed",x.name);
+  await save();
+}
+// One tap: add one until the goal, tap again when it's done to take one back (undo).
+const tapHabit = (x, day) => setHabit(x, day, hDone(x, day) ? hCount(x, day) - 1 : hCount(x, day) + 1);
+const toggleHabit = tapHabit;
+function ring(x, day, size){
+  const g = hGoal(x), c = hCount(x, day), done = c >= g, r = 15.5, len = 2*Math.PI*r, frac = Math.min(1, c/g);
+  return h("span",{class:"ring"+(done ? " done" : ""), "aria-hidden":"true", style:`width:${size}px;height:${size}px`, html:
+    `<svg viewBox="0 0 36 36" width="${size}" height="${size}"><circle cx="18" cy="18" r="${r}" fill="none" stroke="var(--line)" stroke-width="3"/>`+
+    (frac ? `<circle cx="18" cy="18" r="${r}" fill="${done ? "var(--accent)" : "none"}" stroke="var(--accent)" stroke-width="3" stroke-linecap="round" stroke-dasharray="${len*frac} ${len}" transform="rotate(-90 18 18)"/>` : "")+
+    (done ? `<path d="M11.5 18.5l4.5 4.5 8.5-9" fill="none" stroke="var(--accent-ink)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>` : "")+`</svg>`});
+}
 function vHabits(){
-  const d = S.d, t = todayStr(), days = [...Array(7)].map((_,i) => ymd(addDays(new Date(), i-6)));
-  const inp = h("input",{placeholder:"New habit, e.g. Read 10 pages", "aria-label":"New habit"});
-  const add = async e => { e.preventDefault(); const name = inp.value.trim(); if (!name) return; d.habits.push({id:uid(), name, log:{}, created:now()}); log("Habits","created",name); await save(); render(); };
-  const card = x => h("div",{class:"card"},
+  const d = S.d, ui = S.ui, t = todayStr();
+  ui.wk ??= 0;
+  const mon = addDays(mondayOf(new Date()), ui.wk*7);
+  const days = [...Array(habitWeek())].map((_,i) => ymd(addDays(mon, i)));
+  const range = `${parseYmd(days[0]).toLocaleDateString(undefined,{month:"short",day:"numeric"})} – ${parseYmd(days.at(-1)).toLocaleDateString(undefined,{month:"short",day:"numeric"})}`;
+  const rest = isRest(t), doneToday = d.habits.filter(x => hDone(x, t)).length, total = d.habits.length;
+  const weekLbl = ui.wk === 0 ? "This week" : ui.wk === -1 ? "Last week" : ui.wk === 1 ? "Next week" : range;
+  const dayHead = h("div",{class:"hweek"}, days.map(day => { const dt = parseYmd(day);
+    return h("div",{class:"hday"+(day===t ? " today" : "")}, h("span",null, dt.toLocaleDateString(undefined,{weekday:"short"})), h("b",null, dt.getDate())); }));
+  const summary = h("div",{class:"card hsum"},
     h("div",{class:"row"},
-      h("button",{class:"btn", type:"button", "aria-pressed":String(!!x.log[t]), "aria-label":"Done today", style:"width:2.8rem;height:2.8rem;padding:0;border-radius:50%;font-size:1.2rem", onclick: async () => { await toggleHabit(x,t); render(); }}, x.log[t] ? "✓" : ""),
-      h("div",{class:"grow"}, h("div",{class:"name"}, x.name), h("div",{class:"meta"}, `🔥 ${streak(x)} day streak · best ${bestStreak(x)} · ${Object.keys(x.log).length} total`)),
-      h("button",{class:"btn sm ghost", type:"button", onclick:() => editHabit(x)},"Edit")),
-    h("div",{class:"row", style:"margin-top:.6rem;gap:.3rem;flex-wrap:nowrap"}, days.map(day => h("button",{type:"button", class:"btn sm", "aria-pressed":String(!!x.log[day]), "aria-label":day, style:"flex:1;min-width:0;flex-direction:column;gap:0;padding:.25rem 0",
-      onclick: async () => { await toggleHabit(x,day); render(); }}, h("span",{class:"small muted"}, parseYmd(day).toLocaleDateString(undefined,{weekday:"narrow"})), h("span",null, x.log[day] ? "●" : "○")))));
-  return h("div",null, head("Habits"),
-    h("form",{class:"toolbar", onsubmit:add}, inp, h("button",{class:"btn primary", type:"submit"},"+ Add habit")),
-    d.habits.length ? h("div",{class:"grid g2"}, d.habits.map(card)) : h("div",{class:"empty"},"No habits yet. Add one small thing you want to do every day."));
+      h("button",{class:"iconbtn", type:"button", "aria-label":"Previous week", onclick:() => { ui.wk--; render(); }}, "‹"),
+      h("div",{class:"grow", style:"text-align:center"}, h("div",{style:"font-weight:650"}, weekLbl), h("div",{class:"small muted"}, range)),
+      h("button",{class:"iconbtn", type:"button", "aria-label":"Next week", onclick:() => { ui.wk++; render(); }}, "›")),
+    total ? h("div",{style:"margin-top:.6rem"},
+      h("div",{class:"row small"}, h("span",{class:"grow"}, rest ? "Sunday is a rest day. Your streaks are safe today." : `Today: ${doneToday} of ${total} done`), rest ? null : h("b",null, Math.round(doneToday/total*100)+"%")),
+      rest ? null : h("div",{class:"meter", style:"margin-top:.35rem"}, h("i",{style:`width:${doneToday/total*100}%;background:var(--accent)`}))) : null,
+    ui.wk !== 0 ? h("div",{style:"text-align:center;margin-top:.5rem"}, h("button",{class:"btn sm ghost", type:"button", onclick:() => { ui.wk = 0; render(); }},"Back to this week")) : null);
+  const row = x => {
+    const g = hGoal(x), c = hCount(x, t), canToday = !rest;
+    return h("div",{class:"card habit"},
+      h("div",{class:"row", style:"flex-wrap:nowrap"},
+        h("button",{class:"hbig", type:"button", disabled: canToday ? null : true, "aria-label": `${x.name}: ${g > 1 ? `${c} of ${g}` : hDone(x,t) ? "done" : "not done"} today`, title: canToday ? (hDone(x,t) ? "Tap to undo" : g > 1 ? "Tap to add one" : "Tap when done") : "Rest day",
+          onclick: async () => { await tapHabit(x, t); render(); }}, ring(x, t, 46), g > 1 ? h("span",{class:"hcount"}, `${c}/${g}`) : null),
+        h("div",{class:"grow"}, h("div",{class:"name"}, x.name),
+          h("div",{class:"meta"}, `🔥 ${streak(x)} day streak · best ${bestStreak(x)}`, g > 1 ? ` · ${g}× a day` : "")),
+        g > 1 && c > 0 && !hDone(x,t) ? h("button",{class:"btn sm ghost", type:"button", "aria-label":"Take one back", onclick: async () => { await setHabit(x, t, c-1); render(); }},"−1") : null,
+        h("button",{class:"iconbtn", type:"button", "aria-label":`Edit ${x.name}`, title:"Edit", onclick:() => editHabit(x), html:svgIcon("settings", 18)})),
+      h("div",{class:"hweek cells"}, days.map(day => {
+        const future = day > t, off = isRest(day);
+        return h("button",{type:"button", class:"hcell"+(day===t ? " today" : ""), disabled: future || off ? true : null,
+          "aria-label": `${x.name}, ${parseYmd(day).toLocaleDateString(undefined,{weekday:"long", month:"short", day:"numeric"})}: ${hCount(x,day)} of ${g}`,
+          onclick: async () => { await tapHabit(x, day); render(); }}, future ? h("span",{class:"hdot"}) : ring(x, day, 26));
+      })));
+  };
+  const weekSeg = h("div",{class:"row small muted", style:"justify-content:center;margin-top:1rem"}, "Week:",
+    h("div",{class:"seg", role:"group", "aria-label":"Habit week"}, [[6,"Mon–Sat"],[7,"Mon–Sun"]].map(([v,l]) => h("button",{type:"button", "aria-pressed":String(habitWeek()===v), onclick: async () => { d.settings.habitWeek = v; await save(); render(); }}, l))));
+  return h("div",{class:"habits", style:`--hd:${habitWeek()}`}, head("Habits", h("button",{class:"btn primary", type:"button", onclick:() => editHabit(null)},"+ New habit")),
+    summary,
+    total ? h("div",null, h("div",{class:"hweek-head"}, dayHead), d.habits.map(row)) :
+      h("div",{class:"empty"}, h("p",null,"No habits yet. Add small things you want to do every day, like drinking water or brushing your teeth."),
+        h("button",{class:"btn primary", type:"button", onclick:() => editHabit(null)},"+ New habit")),
+    weekSeg);
 }
 function editHabit(x){
+  const isNew = !x; x = x || {name:"", goal:1};
   openDialog(close => {
-    const name = h("input",{value:x.name, required:true});
-    return h("form",{onsubmit: async e => { e.preventDefault(); if (!name.value.trim()) return; x.name = name.value.trim(); log("Habits","updated",x.name); await save(); close(); render(); }},
-      h("h2",null,"Edit habit"), field("Name", name),
+    const name = h("input",{value:x.name, required:true, placeholder:"e.g. Drink water"});
+    const goal = h("select",null, [...Array(12)].map((_,i) => opt(String(i+1), i ? `${i+1} times a day` : "Once a day", hGoal(x)===i+1)));
+    return h("form",{onsubmit: async e => { e.preventDefault(); const n = name.value.trim(); if (!n) return;
+        if (isNew){ S.d.habits.push({id:uid(), name:n, goal:+goal.value, log:{}, created:now(), updated:now()}); log("Habits","created",n); }
+        else { x.name = n; x.goal = +goal.value; x.updated = now(); log("Habits","updated",n); }
+        await save(); close(); render(); }},
+      h("h2",null, isNew ? "New habit" : "Edit habit"), field("Name", name), field("How often", goal, "For things like 8 glasses of water, pick 8 times a day and tap once per glass."),
       h("div",{class:"row", style:"margin-top:1rem"},
-        h("button",{class:"btn danger", type:"button", onclick: async () => { if (!confirm(`Delete "${x.name}" and its whole history?`)) return; S.d.habits = S.d.habits.filter(y => y !== x); log("Habits","deleted",x.name); await save(); close(); render(); }},"Delete"),
-        h("span",{class:"spacer"}), h("button",{class:"btn", type:"button", onclick:close},"Cancel"), h("button",{class:"btn primary", type:"submit"},"Save")));
+        isNew ? null : h("button",{class:"btn danger", type:"button", onclick: async () => { if (!confirm(`Delete "${x.name}" and its whole history?`)) return; S.d.habits = S.d.habits.filter(y => y !== x); log("Habits","deleted",x.name); await save(); close(); render(); }},"Delete"),
+        h("span",{class:"spacer"}), h("button",{class:"btn", type:"button", onclick:close},"Cancel"), h("button",{class:"btn primary", type:"submit"}, isNew ? "Add habit" : "Save")));
   });
 }
 
