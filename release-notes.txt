@@ -1,4 +1,5 @@
 # One line per version, shown in the app's "Update available" banner.
+0.11.0: Updates are now signed: Klepsydra only offers and installs an update if its info carries Klepsydra's own signature.
 0.10.2: Windows Hello unlock now uses a proper Windows Hello key instead of a saved copy of the unlock key. If you had it on, confirm with Windows Hello once after your next password unlock.
 0.10.1: Stronger protection for backups and sync: your vault's lock settings are now signed, so a sync server or a tampered file can't swap them or bring back an old password.
 0.10.0: Real reminders: tasks with a time now remind you even when the app is closed on your phone, or sits in the tray on your PC (closing the window keeps it there; change this in Settings → Reminders). Reminders say "a task is due" unless you choose to show task names, and unlocking lists any you missed.

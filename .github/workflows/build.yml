@@ -122,9 +122,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release upload "v$VERSION" "Klepsydra_${VERSION}_android.apk" --clobber --repo "$GITHUB_REPOSITORY"
 
-      - name: Publish update info (latest.json)
+      - name: Publish update info (latest.json + signature)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           gh release download "v$VERSION" -p "*x64-setup.exe" -D dl --repo "$GITHUB_REPOSITORY" --clobber
           EXE=$(ls dl/*x64-setup.exe | head -1)
@@ -139,4 +141,11 @@ jobs:
             require("fs").writeFileSync("latest.json", JSON.stringify(m, null, 2));'
           [ -n "$(node -p "require('./latest.json').notes")" ] || echo "::warning::No line for $VERSION in release-notes.txt"
           cat latest.json
-          gh release upload "v$VERSION" latest.json --clobber --repo "$GITHUB_REPOSITORY"
+          # Sign the update info. Klepsydra 0.11+ ignores update info that isn't signed with this key.
+          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            npx tauri signer sign latest.json
+            gh release upload "v$VERSION" latest.json latest.json.sig --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            echo "::error::No TAURI_SIGNING_PRIVATE_KEY secret, so latest.json is unsigned and Klepsydra 0.11+ won't offer this update."
+            gh release upload "v$VERSION" latest.json --clobber --repo "$GITHUB_REPOSITORY"
+          fi

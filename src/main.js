@@ -2237,7 +2237,7 @@ async function installUpdate(){
   }
   if (!confirm(`Install Klepsydra ${m.version} now? Klepsydra will close, update, and open again. Your data stays as it is.`)) return;
   UP.busy = true; showUpdateBanner();
-  try { await saveChain; await api("update_install", {url:m.windows.url, sha256:m.windows.sha256}); }
+  try { await saveChain; await api("update_install"); }
   catch (e) { UP.busy = false; showUpdateBanner(); toast(errText(e) || "The update didn't install."); }
 }
 setTimeout(() => checkUpdates(false), 5000);

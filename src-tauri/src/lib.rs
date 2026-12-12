@@ -1,4 +1,5 @@
 mod vault;
+mod updates;
 #[cfg(desktop)]
 mod mcp;
 #[cfg(windows)]
@@ -310,25 +311,40 @@ fn show_main(app: &tauri::AppHandle) {
 }
 
 // ---------- updates ----------
-/// Reads the release manifest (latest.json).
+/// The update info that last passed the signature check. Installing only ever uses this.
+static VERIFIED_UPDATE: Mutex<Option<serde_json::Value>> = Mutex::new(None);
+
+/// Reads the release manifest (latest.json) and its signature (latest.json.sig), and returns the manifest
+/// only if the signature matches Klepsydra's built-in update key.
 #[tauri::command]
 async fn update_check(url: String) -> CmdResult<String> {
-    if !url.starts_with("https://") { return Err("Bad update address.".into()); }
-    tauri::async_runtime::spawn_blocking(move || {
-        ureq::get(&url).set("User-Agent", "Klepsydra-app").timeout(std::time::Duration::from_secs(20)).call()
+    if !url.starts_with(updates::DOWNLOAD_PREFIX) && !url.starts_with("https://github.com/J3diael/klepsydra/releases/latest/download/") {
+        return Err("Bad update address.".into());
+    }
+    let (body, sig) = tauri::async_runtime::spawn_blocking(move || -> CmdResult<(String, String)> {
+        let get = |u: &str| ureq::get(u).set("User-Agent", "Klepsydra-app").timeout(std::time::Duration::from_secs(20)).call()
             .map_err(|_| "Couldn't check for updates. Check your internet connection.".to_string())?
-            .into_string().map_err(|e| e.to_string())
-    }).await.map_err(|e| e.to_string())?
+            .into_string().map_err(|e| e.to_string());
+        let body = get(&url)?;
+        let sig = get(&format!("{url}.sig")).map_err(|_| "The update info has no signature, so it was ignored.".to_string())?;
+        Ok((body, sig))
+    }).await.map_err(|e| e.to_string())??;
+    let m = updates::verify(&body, &sig)?;
+    *VERIFIED_UPDATE.lock().map_err(|e| e.to_string())? = Some(m);
+    Ok(body)
 }
 
-/// Windows: download the new installer, check its fingerprint, run it, and close
+/// Windows: download the new installer named in the signed update info, check its SHA-256, run it, and close
 /// Klepsydra so the installer can replace it (it reopens the app when done).
 #[cfg(desktop)]
 #[tauri::command]
-async fn update_install(app: tauri::AppHandle, url: String, sha256: String) -> CmdResult<()> {
+async fn update_install(app: tauri::AppHandle) -> CmdResult<()> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
-    if !url.starts_with("https://") { return Err("Bad update address.".into()); }
+    let m = VERIFIED_UPDATE.lock().map_err(|e| e.to_string())?.clone().ok_or("Check for updates first.")?;
+    let url = m["windows"]["url"].as_str().unwrap_or_default().to_string();
+    let sha256 = m["windows"]["sha256"].as_str().unwrap_or_default().to_string();
+    if !url.starts_with(updates::DOWNLOAD_PREFIX) || sha256.len() != 64 { return Err("The update info is incomplete.".into()); }
     let path = std::env::temp_dir().join("Klepsydra-update-setup.exe");
     let p2 = path.clone();
     tauri::async_runtime::spawn_blocking(move || -> CmdResult<()> {
