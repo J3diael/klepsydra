@@ -332,6 +332,152 @@ function quickRow(){
     h("div",{class:"hint"}, QK.on ? `On. ${hint}` : hint));
 }
 
+/* ================= CLAUDE CONNECTOR (PC) ================= */
+// Claude Desktop talks to Klepsydra through a small local bridge. Every call lands here and
+// runs against the open vault. There are no tools for logins, passwords or 2FA codes.
+const MC = {available:false, exe:""};
+const mcpOn = () => !!prefs.mcp;
+async function mcpSync(){ try { Object.assign(MC, await api("mcp_set", {on: mcpOn()})); } catch { MC.available = false; } }
+const lc = v => String(v ?? "").trim().toLowerCase();
+const dayOk = v => /^\d{4}-\d{2}-\d{2}$/.test(String(v||""));
+const listName = id => S.d.lists.find(l => l.id === id)?.name || "";
+const listId = name => { if (!name) return ""; const n = lc(name); let L = S.d.lists.find(l => lc(l.name) === n);
+  if (!L){ L = {id:uid(), name:String(name).trim(), color:FOLDER_COLORS[S.d.lists.length % FOLDER_COLORS.length]}; S.d.lists.push(L); } return L.id; };
+const taskOut = x => ({id:x.id, title:x.title, due:x.due||null, time:x.time||null, priority:x.priority||null, list:listName(x.list)||null, tags:x.tags||[], repeats:x.rep||null, done:x.status==="done", notes:x.desc||undefined});
+const findBy = (arr, id, name, key) => arr.find(x => x.id === id) || (name ? (arr.find(x => lc(x[key]) === lc(name)) || arr.find(x => lc(x[key]).includes(lc(name)))) : null);
+function habitOut(x){ const t = todayStr(), mon = mondayOf(new Date());
+  return {id:x.id, name:x.name, times_per_day:hGoal(x), today:hCount(x,t), done_today:hDone(x,t), streak:streak(x), best_streak:bestStreak(x),
+    this_week: Object.fromEntries([...Array(habitWeek())].map((_,i) => { const d = ymd(addDays(mon,i)); return [d, hCount(x,d)]; }))}; }
+function monthMoney(m){
+  const d = S.d, cur = d.settings.currency, inM = x => (x.date||"").startsWith(m) && (x.currency||cur) === cur;
+  const exp = d.expenses.filter(inM), inc = d.income.filter(inM), byCat = {};
+  for (const e of exp) byCat[e.category] = Math.round(((byCat[e.category]||0) + e.amount)*100)/100;
+  const sum = a => Math.round(a.reduce((t,x) => t + (+x.amount||0), 0)*100)/100;
+  return {month:m, currency:cur, income:sum(inc), spent:sum(exp), left:Math.round((sum(inc)-sum(exp))*100)/100,
+    by_category:Object.entries(byCat).map(([c,v]) => ({category:c, spent:v, budget:+d.budgets[c]||null})), budgets:d.budgets};
+}
+const MCP_TOOLS = {
+  get_today(){
+    const d = S.d, t = todayStr();
+    return {date:t, weekday:new Date().toLocaleDateString(undefined,{weekday:"long"}), name:d.profile.name,
+      tasks_due:d.tasks.filter(x => x.status!=="done" && x.due && x.due <= t).sort(byDue).map(taskOut),
+      habits:isRest(t) ? "Rest day (Sunday)" : d.habits.map(habitOut).map(h => ({name:h.name, today:h.today, times_per_day:h.times_per_day, done:h.done_today, streak:h.streak})),
+      renewing_soon:d.subs.filter(x => x.active!==false && x.next && x.next <= ymd(addDays(new Date(),7))).map(x => ({name:x.name, amount:x.amount, currency:x.currency, next:x.next})),
+      this_month:monthMoney(t.slice(0,7))};
+  },
+  list_tasks(a){
+    const v = a.view || "today", t = todayStr();
+    let xs = S.d.tasks.filter(x => v === "overdue" ? (x.status!=="done" && x.due && x.due < t) : inView(x, v));
+    if (a.list){ const n = lc(a.list); xs = xs.filter(x => lc(listName(x.list)) === n); }
+    if (a.search){ const q = lc(a.search); xs = xs.filter(x => lc(x.title+" "+(x.desc||"")+" "+(x.tags||[]).join(" ")).includes(q)); }
+    return {view:v, count:xs.length, tasks:xs.sort(byDue).slice(0,200).map(taskOut)};
+  },
+  async add_task(a){
+    const o = parseQuick(String(a.text||"")); if (!o.title) throw "The task needs a title.";
+    if (o.newList) o.list = listId(o.newList);
+    if (a.list) o.list = listId(a.list);
+    if (dayOk(a.due)) o.due = a.due;
+    if (/^\d{1,2}:\d{2}$/.test(a.time||"")) o.time = a.time.padStart(5,"0");
+    if (a.priority != null) o.priority = {high:"high",med:"med",medium:"med",low:"low"}[lc(a.priority)] || "";
+    const x = {id:uid(), title:o.title, desc:String(a.notes||""), status:"todo", due:o.due, time:o.time, priority:o.priority, tags:o.tags, list:o.list, rep:o.rep, subs:[], created:now(), updated:now()};
+    S.d.tasks.push(x); log("Claude","added task",x.title); await save();
+    return {added:taskOut(x)};
+  },
+  async complete_task(a){
+    const x = findBy(S.d.tasks.filter(t => t.status!=="done"), a.id, a.title, "title"); if (!x) throw "No open task matches that.";
+    setStatus(x, "done"); await save(); return {completed:x.title, next_due: x.status==="todo" ? x.due : null};
+  },
+  async update_task(a){
+    const x = S.d.tasks.find(t => t.id === a.id); if (!x) throw "No task with that id.";
+    if (a.title) x.title = String(a.title);
+    if (a.due !== undefined) x.due = dayOk(a.due) ? a.due : "";
+    if (a.time !== undefined) x.time = /^\d{1,2}:\d{2}$/.test(a.time||"") ? a.time.padStart(5,"0") : "";
+    if (a.priority !== undefined) x.priority = {high:"high",med:"med",medium:"med",low:"low"}[lc(a.priority)] || "";
+    if (a.list !== undefined) x.list = listId(a.list);
+    if (a.notes !== undefined) x.desc = String(a.notes);
+    x.updated = now(); log("Claude","updated task",x.title); await save(); return {updated:taskOut(x)};
+  },
+  list_habits(){ return {week: habitWeek()===6 ? "Monday to Saturday" : "Monday to Sunday", rest_day_today:isRest(todayStr()), habits:S.d.habits.map(habitOut)}; },
+  async check_habit(a){
+    const x = findBy(S.d.habits, a.habit, a.habit, "name"); if (!x) throw `No habit called "${a.habit}".`;
+    const day = dayOk(a.date) ? a.date : todayStr(); if (day > todayStr()) throw "Can't check in a future day.";
+    await setHabit(x, day, Number.isInteger(a.count) ? a.count : hCount(x, day) + 1);
+    log("Claude","checked habit",x.name); return habitOut(x);
+  },
+  async add_habit(a){
+    const name = String(a.name||"").trim(); if (!name) throw "The habit needs a name.";
+    const x = {id:uid(), name, goal:Math.max(1, Math.min(12, +a.times_per_day || 1)), log:{}, created:now(), updated:now()};
+    S.d.habits.push(x); log("Claude","added habit",name); await save(); return habitOut(x);
+  },
+  search_notes(a){
+    const q = lc(a.query);
+    return {notes:S.d.notes.filter(n => !q || lc(n.title+" "+n.body).includes(q)).sort((x,y) => y.updated-x.updated).slice(0,30)
+      .map(n => ({id:n.id, title:n.title, updated:new Date(n.updated).toISOString(), preview:String(n.body||"").slice(0,200)}))};
+  },
+  read_note(a){ const n = S.d.notes.find(x => x.id === a.id); if (!n) throw "No note with that id."; return {id:n.id, title:n.title, body:n.body, updated:new Date(n.updated).toISOString()}; },
+  async add_note(a){
+    const n = {id:uid(), title:String(a.title||"Untitled"), body:String(a.body||""), folderId:"", fav:false, created:now(), updated:now()};
+    S.d.notes.push(n); log("Claude","added note",n.title); await save(); return {added:{id:n.id, title:n.title}};
+  },
+  list_journal(a){
+    const from = ymd(addDays(new Date(), -(+a.days || 14)));
+    return {entries:S.d.journal.filter(j => j.date >= from).sort((x,y) => y.date.localeCompare(x.date)).map(j => ({date:j.date, mood:j.mood ? +j.mood : null, title:j.title||null, text:j.body, tags:j.tags||[]}))};
+  },
+  async add_journal(a){
+    const j = {id:uid(), date:dayOk(a.date) ? a.date : todayStr(), mood:a.mood ? String(Math.max(1,Math.min(5,+a.mood))) : "", title:String(a.title||""), body:String(a.text||""), tags:[], created:now(), updated:now()};
+    if (!j.body.trim()) throw "The entry is empty.";
+    S.d.journal.push(j); log("Claude","wrote journal",fmtDate(j.date)); await save(); return {added:{date:j.date}};
+  },
+  async add_expense(a){
+    const amt = Math.round(parseFloat(a.amount)*100)/100; if (!(amt >= 0) || !String(a.item||"").trim()) throw "Give an item and an amount.";
+    const x = {id:uid(), item:String(a.item).trim(), amount:amt, currency:S.d.settings.currency, category:EXP_CATS.includes(a.category) ? a.category : "Other", date:dayOk(a.date) ? a.date : todayStr(), notes:String(a.notes||""), created:now(), updated:now()};
+    S.d.expenses.push(x); log("Claude","added expense",`${x.item} ${money(x.amount,x.currency)}`); await save();
+    return {added:{item:x.item, amount:x.amount, currency:x.currency, category:x.category, date:x.date}, month:monthMoney(x.date.slice(0,7))};
+  },
+  async add_income(a){
+    const amt = Math.round(parseFloat(a.amount)*100)/100; if (!(amt >= 0) || !String(a.source||"").trim()) throw "Give a source and an amount.";
+    const i = {id:uid(), source:String(a.source).trim(), amount:amt, currency:S.d.settings.currency, category:INCOME_CATS.includes(a.category) ? a.category : "Other", date:dayOk(a.date) ? a.date : todayStr(), notes:String(a.notes||""), created:now(), updated:now()};
+    S.d.income.push(i); log("Claude","added income",`${i.source} ${money(i.amount,i.currency)}`); await save();
+    return {added:{source:i.source, amount:i.amount, currency:i.currency, date:i.date}};
+  },
+  money_summary(a){ return monthMoney(/^\d{4}-\d{2}$/.test(a.month||"") ? a.month : todayStr().slice(0,7)); },
+  list_subscriptions(){
+    const subs = S.d.subs.map(x => ({name:x.name, amount:x.amount, currency:x.currency, cycle:x.cycle, next:x.next, active:x.active!==false}));
+    const cur = S.d.settings.currency;
+    return {subscriptions:subs, per_month:Math.round(S.d.subs.filter(x => x.active!==false && (x.currency||cur)===cur).reduce((t,x) => t+perMonth(x),0)*100)/100, currency:cur};
+  }
+};
+async function onMcpCall(ev){
+  const {id, name, arguments: args} = ev.payload || {};
+  let result;
+  try {
+    if (!mcpOn()) throw "The Claude connector is turned off in Klepsydra Settings.";
+    if (!S.key) throw "Klepsydra is locked. Unlock it on your PC, then ask again.";
+    const fn = MCP_TOOLS[name]; if (!fn) throw `Unknown tool ${name}.`;
+    const r = await fn(args || {});
+    result = {result:r};
+    if (!/^(get_|list_|search_|read_|money_)/.test(name)){ bump(); if (document.visibilityState === "visible") toast("Claude updated Klepsydra"); if (!$("dlg").open && !uiBusy()) render(); }
+  } catch (e) { result = {error: typeof e === "string" ? e : (errText(e) || "Something went wrong.")}; }
+  api("mcp_reply", {id, result}).catch(() => {});
+}
+function claudeSection(sec){
+  if (!MC.available) return null;
+  const on = mcpOn();
+  return sec("Claude connector",
+    h("p",{class:"small", style:"margin-top:0"},"Let Claude Desktop on this PC read and add tasks, habits, notes, journal entries and money records. Passwords and 2FA codes are never shared. It only works while Klepsydra is open and unlocked."),
+    h("div",{class:"row"}, icon("sync"), h("span",{class:"grow", style:"font-weight:600"}, on ? "On" : "Off"),
+      h("button",{class:"btn sm"+(on ? "" : " primary"), type:"button", onclick: async () => { prefs.mcp = !on; savePrefs(); await mcpSync(); log("Security", prefs.mcp ? "turned on" : "turned off", "Claude connector"); await save(); render(); }}, on ? "Turn off" : "Turn on")),
+    on ? h("div",{style:"margin-top:.75rem"},
+      h("button",{class:"btn", type:"button", onclick: async () => {
+        try { const files = await api("mcp_setup"); openDialog(close => h("div",null, h("h2",null,"Claude Desktop is set up"),
+            h("ol",null, h("li",null,"Quit Claude Desktop completely (right-click its icon near the clock → Quit), then open it again."), h("li",null,"Ask Claude something like: \"What's on my Klepsydra today?\" or \"Add 'buy rice' to my tasks tomorrow.\""), h("li",null,"The first time, Claude asks for permission to use Klepsydra. Choose Allow.")),
+            h("p",{class:"hint"},"Saved to: "+files.join(", ")),
+            h("div",{class:"row", style:"justify-content:flex-end"}, h("button",{class:"btn primary", type:"button", onclick:close},"OK"))));
+        } catch (e) { toast("Couldn't set up Claude Desktop: " + (errText(e) || "unknown error")); }
+      }}, "Set up Claude Desktop"),
+      h("p",{class:"hint"},"Don't have it yet? Get Claude Desktop from claude.ai/download, sign in, then press this button.")) : null);
+}
+
 /* ================= restore / import ================= */
 function pickFile(accept, cb){
   const f = $("file-in"); f.value = ""; f.accept = accept;
@@ -2057,6 +2203,7 @@ function vSettings(){
           h("button",{class:"btn", type:"button", onclick:changeMaster},"Change master password"),
           h("button",{class:"btn", type:"button", onclick:newCode},"Make a new recovery code"))),
       syncSection(sec),
+      claudeSection(sec),
       sec("Backup & data",
         h("p",{class:"small", style:"margin-top:0"}, "Your data lives in one encrypted file on this computer. If the computer breaks or is lost, only a backup can bring it back. Backups are encrypted, so Google Drive or a USB stick is fine."),
         h("p",{class:"small "+(lb ? "muted" : ""), style: lb ? "" : "color:var(--danger)"}, lb ? "Last backup: "+fmtTime(lb) : "No backup yet."),
@@ -2132,6 +2279,8 @@ function resetVault(){
 /* ================= start ================= */
 async function start(){
   listen("lock-now", () => { if (S.key) lock(); }).catch(() => {});
+  listen("mcp-call", onMcpCall).catch(() => {});
+  mcpSync();
   try {
     const st = await api("vault_status");
     if (st.exists) lock({auto:true}); else gate("g-create");

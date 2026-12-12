@@ -1,4 +1,6 @@
 mod vault;
+#[cfg(desktop)]
+mod mcp;
 #[cfg(windows)]
 mod hello;
 
@@ -240,6 +242,36 @@ async fn hello_enable() -> CmdResult<()> { Err("Windows Hello is only on PC.".in
 #[tauri::command]
 async fn hello_unlock() -> CmdResult<String> { Err("Windows Hello is only on PC.".into()) }
 
+// ---------- Claude Desktop connector (PC only) ----------
+#[cfg(desktop)]
+pub fn mcp_bridge() { mcp::bridge() }
+#[cfg(not(desktop))]
+pub fn mcp_bridge() {}
+
+#[cfg(desktop)]
+#[tauri::command]
+fn mcp_set(on: bool) -> CmdResult<serde_json::Value> {
+    mcp::ENABLED.store(on, std::sync::atomic::Ordering::SeqCst);
+    Ok(serde_json::json!({"available": true, "exe": std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default()}))
+}
+#[cfg(not(desktop))]
+#[tauri::command]
+fn mcp_set(_on: bool) -> CmdResult<serde_json::Value> { Ok(serde_json::json!({"available": false})) }
+
+#[cfg(desktop)]
+#[tauri::command]
+fn mcp_reply(id: u64, result: serde_json::Value) { mcp::reply(id, result) }
+#[cfg(not(desktop))]
+#[tauri::command]
+fn mcp_reply(_id: u64, _result: serde_json::Value) {}
+
+#[cfg(desktop)]
+#[tauri::command]
+async fn mcp_setup() -> CmdResult<Vec<String>> { mcp::setup_claude_desktop() }
+#[cfg(not(desktop))]
+#[tauri::command]
+async fn mcp_setup() -> CmdResult<Vec<String>> { Err("Only on PC.".into()) }
+
 // ---------- updates ----------
 /// Reads the release manifest (latest.json).
 #[tauri::command]
@@ -342,6 +374,11 @@ pub fn run() {
 
             #[cfg(desktop)]
             tray(app)?;
+            #[cfg(desktop)]
+            {
+                let handle = app.handle().clone();
+                mcp::start_server(move |call| { let _ = handle.emit("mcp-call", call); });
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -349,7 +386,8 @@ pub fn run() {
             vault_change_password, vault_new_recovery_code, vault_export_backup, vault_restore_backup,
             vault_backup_text, vault_restore_text, vault_reset, breach_range,
             sync_pull, sync_push, sync_join, local_get, local_set, update_check, update_install,
-            quick_status, quick_enable_key, quick_unlock_key, quick_disable, hello_enable, hello_unlock
+            quick_status, quick_enable_key, quick_unlock_key, quick_disable, hello_enable, hello_unlock,
+            mcp_set, mcp_reply, mcp_setup
         ])
         .run(tauri::generate_context!())
         .expect("error while running Klepsydra");

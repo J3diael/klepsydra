@@ -28,6 +28,8 @@ Old HTML Jediael or My Vault backups go in through **Settings → Import from Je
 7. In-app updates (v0.7): each release publishes `latest.json`; the apps check it and update with one click (Windows installs and reopens; Android downloads the APK).
 8. Fingerprint and menu (v0.8): fingerprint unlock on Android (key sealed in the Android Keystore) and Windows Hello on PC (key protected by Windows DPAPI); a collapsible menu; Lucide icons; brand logos from simple-icons (CC0) for vault and subscription entries, bundled so nothing is fetched online.
 
+9. Claude connector (v0.9, PC): `klepsydra.exe --mcp` is an MCP stdio server for Claude Desktop. It forwards tool calls to the running, unlocked app over 127.0.0.1 with a per-run secret (see `src-tauri/src/mcp.rs`). Tools cover tasks, habits, notes, journal, budget, income and subscriptions; there are no tools for logins or 2FA codes. Off by default; Settings → Claude connector turns it on and writes Claude Desktop's config.
+
 ## For developers
 
 ```
