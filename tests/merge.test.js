@@ -53,3 +53,40 @@ describe("mergeData", () => {
     expect(out.tasks.map(x => x.id)).toEqual(["a","b"]);
   });
 });
+
+describe("field-level merge (both devices edited the same record)", () => {
+  it("keeps a title edit from one device and a due-date edit from the other", () => {
+    const B = [t("a","Pay rent",1,{due:"2026-12-15", priority:""})];
+    const L = [t("a","Pay rent + water",2,{due:"2026-12-15", priority:""})];
+    const R = [t("a","Pay rent",3,{due:"2026-12-20", priority:"high"})];
+    expect(mergeList(B, L, R, "tasks")[0]).toEqual(t("a","Pay rent + water",3,{due:"2026-12-20", priority:"high"}));
+  });
+  it("on a true conflict the later edit wins that field only", () => {
+    const B = [t("a","A",1,{desc:"x"})], L = [t("a","From L",5,{desc:"x"})], R = [t("a","From R",3,{desc:"y"})];
+    expect(mergeList(B, L, R, "tasks")[0]).toMatchObject({title:"From L", desc:"y", updated:5});
+  });
+  it("merges subtasks by id", () => {
+    const s = (id, text, done) => ({id, text, done});
+    const B = [t("a","A",1,{subs:[s(1,"one",false), s(2,"two",false)]})];
+    const L = [t("a","A",2,{subs:[s(1,"one",true), s(2,"two",false)]})];
+    const R = [t("a","A edited",3,{subs:[s(1,"one",false), s(2,"two",false), s(3,"three",false)]})];
+    const x = mergeList(B, L, R, "tasks")[0];
+    expect(x.title).toBe("A edited");
+    expect(x.subs).toEqual([s(1,"one",true), s(2,"two",false), s(3,"three",false)]);
+  });
+  it("habit logs merge day by day, so an un-tick on one device sticks", () => {
+    const B = [{id:"h", name:"Run", updated:1, log:{"d1":1, "d2":1}}];
+    const L = [{id:"h", name:"Run", updated:2, log:{"d1":1}}];            // un-ticked d2
+    const R = [{id:"h", name:"Run daily", updated:3, log:{"d1":1, "d2":1, "d3":1}}];
+    expect(mergeList(B, L, R, "habits")[0]).toEqual({id:"h", name:"Run daily", updated:3, log:{"d1":1, "d3":1}});
+  });
+  it("keeps the losing note text as a separate note, with the same id on both devices", () => {
+    const n = (body, updated, title = "Plan") => ({id:"n", title, body, updated});
+    const B = [n("v1", 1)], L = [n("mine", 2)], R = [n("theirs", 3, "Plan 2")];
+    const a = mergeList(B, L, R, "notes"), b = mergeList(B, R, L, "notes");
+    expect(a.map(x => x.title)).toEqual(["Plan 2", "Plan (other device)"]);
+    expect(a.find(x => x.id === "n").body).toBe("theirs");
+    expect(a.find(x => x.id !== "n").body).toBe("mine");
+    expect(b.map(x => x.id).sort()).toEqual(a.map(x => x.id).sort());
+  });
+});
