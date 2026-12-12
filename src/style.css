@@ -150,7 +150,7 @@ input[type=range]{width:100%;accent-color:var(--accent)}
 .cal .day.out{background:var(--panel2);color:var(--muted)}
 .cal .day.today .dn{background:var(--accent);color:var(--accent-ink);border-radius:999px;padding:0 .4rem}
 .cal .dn{font-size:.8rem;font-weight:600;display:inline-block}
-.ev{font-size:.72rem;border-radius:4px;padding:.05rem .3rem;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;background:var(--accent-soft)}
+.ev{font-size:.75rem;border-radius:4px;padding:.05rem .3rem;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;background:var(--accent-soft)}
 .ev.inc{background:transparent;color:var(--ok);font-weight:600}
 .ev.done{text-decoration:line-through;opacity:.6}
 
@@ -210,7 +210,7 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
   .g4{grid-template-columns:repeat(2,minmax(0,1fr))}
   .stat .n{font-size:1.25rem}
   .toast{bottom:calc(1.5rem + var(--sab))}
-  .ev{font-size:.62rem}
+  .ev{font-size:12px;line-height:1.3}
 }
 @media (min-width: 761px){ .backbtn{display:none !important} .tabbar{display:none} }
 /* phone bottom tabs */
@@ -260,3 +260,9 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
 .qchip{border:0;cursor:pointer;font:inherit;font-size:.72rem}
 .qchip:hover{background:var(--accent-soft);color:var(--ink)}
 .qchip.off{text-decoration:line-through;opacity:.7}
+
+.undo{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(1.25rem + var(--sab));z-index:55;width:min(520px,calc(100% - 1.5rem));display:flex;align-items:center;gap:.6rem;
+  background:var(--ink);color:var(--bg);padding:.5rem .6rem .5rem 1rem;border-radius:10px;box-shadow:0 6px 24px rgba(0,0,0,.25);font-size:.92rem}
+.undo .btn{background:var(--bg);color:var(--ink);border-color:transparent}
+.undo .iconbtn{color:var(--bg)}
+@media (max-width: 760px){ .undo{bottom:calc(4.4rem + var(--sab))} }

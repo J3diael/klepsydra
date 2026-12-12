@@ -64,11 +64,38 @@ function h(tag, props, ...kids){
     else el.setAttribute(k, v === true ? "" : v);
   }
   for (const c of kids.flat(Infinity)){ if (c == null || c === false) continue; el.append(c instanceof Node ? c : String(c)); }
+  // Clickable rows and cells that aren't buttons still work with the keyboard and screen readers.
+  if (props?.onclick && /^(DIV|LI|SPAN|TD|TR)$/.test(el.tagName)){
+    if (!el.hasAttribute("role")) el.setAttribute("role","button");
+    if (!el.hasAttribute("tabindex")) el.tabIndex = 0;
+    el.addEventListener("keydown", e => { if (e.target === el && (e.key === "Enter" || e.key === " ")){ e.preventDefault(); el.click(); } });
+  }
   return el;
 }
 const opt = (value, text, sel) => h("option", {value, selected: sel ? true : null}, text);
 
 let toastT;
+/* ================= undo ================= */
+// Deleting shows an "Undo" bar for 10 seconds instead of asking first.
+let undoT;
+function undoBar(msg, restore){
+  clearTimeout(undoT);
+  let el = $("undo"); if (!el){ el = h("div",{id:"undo", class:"undo", role:"status", "aria-live":"polite"}); document.body.append(el); }
+  const done = () => { clearTimeout(undoT); el.remove(); };
+  el.replaceChildren(h("span",{class:"grow"}, msg),
+    h("button",{class:"btn sm", type:"button", onclick: async () => { done(); if (!S.key) return; await restore(); toast("Restored"); }},"Undo"),
+    h("button",{class:"iconbtn", type:"button", "aria-label":"Dismiss", onclick:done, html:svgIcon("close", 16)}));
+  undoT = setTimeout(done, 10000);
+}
+async function removeWithUndo(key, item, label, mod, unlink, note, after){
+  const i = S.d[key].findIndex(x => x === item || (item.id && x.id === item.id)); if (i < 0) return;
+  S.d[key].splice(i, 1); log(mod, "deleted", label); await save(); bump(); (after || render)();
+  undoBar(`Deleted "${label}".${note ? " "+note : ""}`, async () => {
+    if (!S.d || (item.id && S.d[key].some(x => x.id === item.id))) return;
+    S.d[key].splice(Math.min(i, S.d[key].length), 0, item); if (unlink) unlink();
+    log(mod, "restored", label); await save(); bump(); (after || render)();
+  });
+}
 function toast(msg){ const t = $("toast"); t.textContent = msg; t.classList.add("show"); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove("show"), 2400); }
 
 /* ================= prefs (non-secret) ================= */
@@ -171,6 +198,7 @@ function gate(id){
 function lock(opts){
   clearTimeout(lockT); closeDrawer(); clearInterval(S.ui.clockT);
   if ($("dlg").open) $("dlg").close();
+  $("undo")?.remove(); clearTimeout(undoT);
   const pending = saveChain;
   S.key = false; S.d = null; S.ui = {}; clearTimeout(SY.timer); SY.status = "";
   pending.finally(() => api("vault_lock").catch(() => {}));
@@ -843,7 +871,7 @@ function editLogin(l, preset){
       !isNew ? h("div",{class:"hint"}, "Created "+fmtTime(l.created||l.updated)+" · Last changed "+fmtTime(l.updated)) : null,
       err,
       h("div",{class:"row", style:"margin-top:.75rem"},
-        !isNew ? h("button",{class:"btn danger", type:"button", onclick: async () => { if (!confirm(`Delete "${l.name}"? This can't be undone.`)) return; S.d.logins = S.d.logins.filter(x => x !== l); log("Vault","deleted",l.name); await save(); close(); render(); toast("Deleted"); }},"Delete") : null,
+        !isNew ? h("button",{class:"btn danger", type:"button", onclick: async () => { close(); await removeWithUndo("logins", l, l.name, "Vault"); }},"Delete") : null,
         h("span",{class:"spacer"}), h("button",{class:"btn", type:"button", onclick:close},"Cancel"), h("button",{class:"btn primary", type:"submit"},"Save")));
   });
 }
@@ -852,7 +880,20 @@ function editLogin(l, preset){
 function esc(s){ return s.replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
 function inline(s){
   return s.replace(/`([^`]+)`/g,"<code>$1</code>").replace(/\*\*([^*]+)\*\*/g,"<strong>$1</strong>").replace(/(^|[^*])\*([^*]+)\*/g,"$1<em>$2</em>")
-    .replace(/~~([^~]+)~~/g,"<del>$1</del>").replace(/\[([^\]]+)\]\(([^)\s]+)\)/g,'<span class="lnk" title="$2">$1</span>');
+    .replace(/~~([^~]+)~~/g,"<del>$1</del>").replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (all, text, url) => /^(https?:\/\/|mailto:)/i.test(url.replace(/&amp;/g,"&"))
+      ? `<a class="lnk" href="#" data-href="${url}" title="${url}">${text}</a>` : `<span class="lnk" title="${url}">${text}</span>`);
+}
+// Links in notes open in the browser, after asking (a note could hold a link that isn't what its text says).
+function linkClick(e){
+  const a = e.target.closest?.("a.lnk[data-href]"); if (!a) return;
+  e.preventDefault(); e.stopPropagation();
+  const url = a.getAttribute("data-href");
+  openDialog(close => h("div",null, h("h2",null,"Open this link?"),
+    h("p",{class:"small mono", style:"word-break:break-all"}, url),
+    h("p",{class:"small muted"},"It opens in your web browser."),
+    h("div",{class:"row", style:"justify-content:flex-end"},
+      h("button",{class:"btn", type:"button", onclick:close},"Cancel"),
+      h("button",{class:"btn primary", type:"button", onclick: async () => { close(); try { await openUrl(url); } catch { toast("Couldn't open that link."); } }},"Open link"))));
 }
 function markdown(src){
   const lines = esc(src||"").split("\n"); let out = "", list = null, code = false;
@@ -899,7 +940,7 @@ function vNotes(){
     const queueSave = () => { note.updated = now(); clearTimeout(saveT); saveT = setTimeout(() => { save(); drawList(); }, 500); };
     const title = h("input",{class:"title", value:note.title, "aria-label":"Note title", oninput:e => { note.title = e.target.value; queueSave(); }, onblur:() => log("Notes","updated",note.title)});
     const body = h("textarea",{"aria-label":"Note text", placeholder:"Write here. Markdown works: # heading, **bold**, - list, - [ ] checkbox", oninput:e => { note.body = e.target.value; queueSave(); }}, note.body);
-    const prev = h("div",{class:"md card", html: markdown(note.body)});
+    const prev = h("div",{class:"md card", html: markdown(note.body)}); prev.addEventListener("click", linkClick);
     const mv = folderSelect("note", note.folderId, false); mv.style.width = "auto";
     mv.onchange = async () => { note.folderId = mv.value; log("Notes","moved",note.title); await save(); toast("Moved"); };
     editor = h("div",{class:"editor"},
@@ -909,7 +950,7 @@ function vNotes(){
         favBtn(note, () => { render(); }), mv,
         h("span",{class:"spacer"}),
         h("button",{class:"btn sm", type:"button", onclick: async () => { const c = Object.assign({}, note, {id:uid(), title:note.title+" (copy)", fav:false, created:now(), updated:now()}); S.d.notes.push(c); log("Notes","duplicated",c.title); await save(); ui.noteId = c.id; render(); toast("Duplicated"); }},"Duplicate"),
-        h("button",{class:"btn sm danger", type:"button", onclick: async () => { if (!confirm(`Delete "${note.title}"?`)) return; S.d.notes = S.d.notes.filter(n => n !== note); log("Notes","deleted",note.title); await save(); ui.noteId = null; render(); toast("Deleted"); }},"Delete")),
+        h("button",{class:"btn sm danger", type:"button", onclick: async () => { ui.noteId = null; await removeWithUndo("notes", note, note.title || "Untitled note", "Notes"); }},"Delete")),
       title, h("div",{class:"hint", style:"margin:0 0 .5rem"}, "Saves automatically · "+fmtTime(note.updated)),
       ui.mode === "write" ? body : prev);
   } else editor = h("div",{class:"editor card empty"}, "Pick a note or make a new one.");
@@ -1140,9 +1181,10 @@ function editList(L){
       h("h2",null, isNew ? "New list" : "Edit list"), field("Name", name), h("label",null,"Color"), sw,
       h("div",{class:"row", style:"margin-top:1.25rem"},
         !isNew ? h("button",{class:"btn danger", type:"button", onclick: async () => {
-          if (!confirm(`Delete the list "${L.name}"? Its tasks move to the Inbox.`)) return;
+          const moved = S.d.tasks.filter(x => x.list === L.id).map(x => x.id);
           for (const x of S.d.tasks) if (x.list === L.id) x.list = "";
-          S.d.lists = S.d.lists.filter(y => y !== L); log("Tasks","deleted","List "+L.name); S.ui.view = "inbox"; await save(); close(); render(); }},"Delete list") : null,
+          S.ui.view = "inbox"; close();
+          await removeWithUndo("lists", L, "List "+L.name, "Tasks", () => { for (const x of S.d.tasks) if (moved.includes(x.id)) x.list = L.id; }, moved.length ? `Its ${moved.length} task(s) moved to the Inbox.` : ""); }},"Delete list") : null,
         h("span",{class:"spacer"}), h("button",{class:"btn", type:"button", onclick:close},"Cancel"), h("button",{class:"btn primary", type:"submit"},"Save")));
   });
 }
@@ -1181,7 +1223,7 @@ function editTask(x, after, preset){
       field("Tags", tags, "Separate with commas"),
       h("label",null,"Checklist"), subBox, newSub,
       h("div",{class:"row", style:"margin-top:1rem"},
-        !isNew ? h("button",{class:"btn danger", type:"button", onclick: async () => { if (!confirm(`Delete "${x.title}"?`)) return; S.d.tasks = S.d.tasks.filter(t => t !== x); log("Tasks","deleted",x.title); await save(); close(); (after||render)(); toast("Deleted"); }},"Delete") : null,
+        !isNew ? h("button",{class:"btn danger", type:"button", onclick: async () => { close(); await removeWithUndo("tasks", x, x.title, "Tasks", null, "", after); }},"Delete") : null,
         !isNew && x.status !== "done" ? h("button",{class:"btn", type:"button", onclick:() => { close(); F.task = x.id; go("focus"); }},"⏳ Focus on this") : null,
         h("span",{class:"spacer"}), h("button",{class:"btn", type:"button", onclick:close},"Cancel"), h("button",{class:"btn primary", type:"submit"},"Save")));
   });
@@ -1413,7 +1455,7 @@ function editIncome(i){
       h("div",{class:"grid", style:"grid-template-columns:1fr 1fr;gap:.75rem"}, field("Category", cat), field("Date", date)),
       field("Notes", notes),
       h("div",{class:"row", style:"margin-top:1rem"},
-        !isNew ? h("button",{class:"btn danger", type:"button", onclick: async () => { if (!confirm(`Delete this income from "${i.source}"?`)) return; S.d.income = S.d.income.filter(x => x !== i); log("Income","deleted",i.source); await save(); close(); render(); toast("Deleted"); }},"Delete") : null,
+        !isNew ? h("button",{class:"btn danger", type:"button", onclick: async () => { close(); await removeWithUndo("income", i, "Income from "+i.source, "Income"); }},"Delete") : null,
         h("span",{class:"spacer"}), h("button",{class:"btn", type:"button", onclick:close},"Cancel"), h("button",{class:"btn primary", type:"submit"},"Save")));
   });
 }
@@ -1450,9 +1492,10 @@ function editFolder(f){
       field("Name", name), h("label",null,"Color"), sw,
       h("div",{class:"row", style:"margin-top:1.25rem"},
         !isNew ? h("button",{class:"btn danger", type:"button", onclick: async () => {
-          if (!confirm(`Delete folder "${f.name}"? Items inside stay, they just won't be in a folder.`)) return;
+          const moved = [...S.d.logins, ...S.d.notes].filter(x => x.folderId === f.id).map(x => x.id);
           for (const x of [...S.d.logins, ...S.d.notes]) if (x.folderId === f.id) x.folderId = "";
-          S.d.folders = S.d.folders.filter(x => x !== f); log("Folders","deleted",f.name); await save(); close(); render(); toast("Deleted"); }},"Delete") : null,
+          close();
+          await removeWithUndo("folders", f, "Folder "+f.name, "Folders", () => { for (const x of [...S.d.logins, ...S.d.notes]) if (moved.includes(x.id)) x.folderId = f.id; }, moved.length ? "Items inside stay, just without a folder." : ""); }},"Delete") : null,
         h("span",{class:"spacer"}), h("button",{class:"btn", type:"button", onclick:close},"Cancel"), h("button",{class:"btn primary", type:"submit"},"Save")));
   });
 }
@@ -1495,7 +1538,7 @@ function vGenerator(){
 function vActivity(){
   const icons = {created:"＋", updated:"✎", deleted:"🗑", completed:"✓", moved:"→", renamed:"✎", duplicated:"⧉", imported:"⇩", exported:"⇧", backup:"⇧", restored:"⇩", reset:"↺", changed:"🔑", recovered:"🔑", "new code":"🔑"};
   const items = S.d.log;
-  return h("div",null, head("Activity log", items.length ? h("button",{class:"btn danger", type:"button", onclick: async () => { if (!confirm("Clear the whole activity log?")) return; S.d.log = []; await save(); render(); toast("Log cleared"); }},"Clear log") : null),
+  return h("div",null, head("Activity log", items.length ? h("button",{class:"btn danger", type:"button", onclick: async () => { const old = S.d.log; S.d.log = []; await save(); render(); undoBar("Activity log cleared", async () => { S.d.log = [...S.d.log, ...old].slice(0,400); await save(); render(); }); }},"Clear log") : null),
     items.length ? h("div",{class:"card"}, h("ul",{class:"list"}, items.map(e => h("li",{class:"li"},
       h("div",{class:"av", style:"background:var(--accent-soft);color:var(--ink)"}, icons[e.act]||"•"),
       h("div",{class:"grow"}, h("div",null, h("strong",null, e.mod), " · ", e.act, e.name ? h("span",null," · ", e.name) : null), h("div",{class:"meta"}, fmtTime(e.t))))))) : h("div",{class:"empty"},"No activity yet."));
@@ -1690,7 +1733,7 @@ function editHabit(x){
         await save(); close(); render(); }},
       h("h2",null, isNew ? "New habit" : "Edit habit"), field("Name", name), field("How often", goal, "For things like 8 glasses of water, pick 8 times a day and tap once per glass."),
       h("div",{class:"row", style:"margin-top:1rem"},
-        isNew ? null : h("button",{class:"btn danger", type:"button", onclick: async () => { if (!confirm(`Delete "${x.name}" and its whole history?`)) return; S.d.habits = S.d.habits.filter(y => y !== x); log("Habits","deleted",x.name); await save(); close(); render(); }},"Delete"),
+        isNew ? null : h("button",{class:"btn danger", type:"button", onclick: async () => { close(); await removeWithUndo("habits", x, x.name, "Habits"); }},"Delete"),
         h("span",{class:"spacer"}), h("button",{class:"btn", type:"button", onclick:close},"Cancel"), h("button",{class:"btn primary", type:"submit"}, isNew ? "Add habit" : "Save")));
   });
 }
@@ -1735,7 +1778,7 @@ function editJournal(j){
       h("div",{class:"grid", style:"grid-template-columns:1fr 1fr;gap:.75rem"}, field("Date", date), field("Title", title)),
       h("label",null,"Mood"), moods, field("Entry", body), field("Tags", tags, "Separate with commas"),
       h("div",{class:"row", style:"margin-top:1rem"},
-        !isNew ? h("button",{class:"btn danger", type:"button", onclick: async () => { if (!confirm("Delete this journal entry?")) return; S.d.journal = S.d.journal.filter(x => x !== j); log("Journal","deleted",fmtDate(j.date)); await save(); close(); render(); toast("Deleted"); }},"Delete") : null,
+        !isNew ? h("button",{class:"btn danger", type:"button", onclick: async () => { close(); await removeWithUndo("journal", j, "Journal entry, "+fmtDate(j.date), "Journal"); }},"Delete") : null,
         h("span",{class:"spacer"}), h("button",{class:"btn", type:"button", onclick:close},"Cancel"), h("button",{class:"btn primary", type:"submit"},"Save")));
   });
 }
@@ -1803,7 +1846,7 @@ function editExpense(x, preset){
       h("div",{class:"grid", style:"grid-template-columns:1fr 1fr;gap:.75rem"}, field("Category", cat), field("Date", date)),
       field("Notes", notes),
       h("div",{class:"row", style:"margin-top:1rem"},
-        !isNew ? h("button",{class:"btn danger", type:"button", onclick: async () => { if (!confirm(`Delete "${x.item}"?`)) return; S.d.expenses = S.d.expenses.filter(y => y !== x); log("Budget","deleted",x.item); await save(); close(); render(); toast("Deleted"); }},"Delete") : null,
+        !isNew ? h("button",{class:"btn danger", type:"button", onclick: async () => { close(); await removeWithUndo("expenses", x, x.item, "Budget"); }},"Delete") : null,
         h("span",{class:"spacer"}), h("button",{class:"btn", type:"button", onclick:close},"Cancel"), h("button",{class:"btn primary", type:"submit"},"Save")));
   });
 }
@@ -1880,7 +1923,7 @@ function editSub(s){
       h("label",{class:"row", style:"font-weight:500"}, active, "Active (uncheck to pause)"),
       field("Notes", notes),
       h("div",{class:"row", style:"margin-top:1rem"},
-        !isNew ? h("button",{class:"btn danger", type:"button", onclick: async () => { if (!confirm(`Delete "${s.name}"? Past payments stay in Budget.`)) return; S.d.subs = S.d.subs.filter(y => y !== s); log("Subscriptions","deleted",s.name); await save(); close(); render(); toast("Deleted"); }},"Delete") : null,
+        !isNew ? h("button",{class:"btn danger", type:"button", onclick: async () => { close(); await removeWithUndo("subs", s, s.name, "Subscriptions", null, "Past payments stay in Budget."); }},"Delete") : null,
         h("span",{class:"spacer"}), h("button",{class:"btn", type:"button", onclick:close},"Cancel"), h("button",{class:"btn primary", type:"submit"},"Save")));
   });
 }
