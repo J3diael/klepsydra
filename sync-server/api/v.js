@@ -2,14 +2,16 @@
 // Holds one encrypted vault copy per sync id. The app encrypts everything with a
 // key that never leaves your devices, so this server only ever sees locked data.
 //
-//   GET /api/v?id=<32 hex>   Authorization: Bearer <token>   -> 200 body + ETag | 404
+//   GET /api/v?id=<32 hex>   Authorization: Bearer <token>   [If-None-Match: <etag>]
+//       -> 200 body + ETag | 304 (unchanged since <etag>) | 404
 //   PUT /api/v?id=<32 hex>   Authorization: Bearer <token>
 //       If-Match: <etag>  (update)  or  If-None-Match: *  (first upload)
 //       -> 200 {etag} | 401 | 412 (someone else synced first: pull, merge, retry)
 import { get, put, BlobPreconditionFailedError } from "@vercel/blob";
 import { createHash, timingSafeEqual } from "node:crypto";
 
-const MAX = 20 * 1024 * 1024;
+// Vercel functions refuse request bodies over 4.5 MB before this code runs; this is a second check.
+const MAX = 4.5 * 1024 * 1024;
 const json = (status, obj, headers = {}) =>
   new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json", "cache-control": "no-store", ...headers } });
 const sha = s => createHash("sha256").update(s).digest("hex");
@@ -21,8 +23,9 @@ function parse(req) {
   return { id, token, dataPath: `v/${id}/data.json`, authPath: `v/${id}/auth` };
 }
 
-async function readText(path) {
-  const r = await get(path, { access: "private", useCache: false });
+async function readText(path, ifNoneMatch) {
+  const r = await get(path, { access: "private", useCache: false, ...(ifNoneMatch ? { ifNoneMatch } : {}) });
+  if (r && r.statusCode === 304) return { same: true, etag: r.blob?.etag || ifNoneMatch };
   if (!r || r.statusCode !== 200) return null;
   return { text: await new Response(r.stream).text(), etag: r.blob.etag };
 }
@@ -41,8 +44,10 @@ export async function GET(req) {
   const ok = await checkAuth(p);
   if (ok === null) return json(404, { error: "not_found" });
   if (!ok) return json(401, { error: "unauthorized" });
-  const d = await readText(p.dataPath);
+  const known = (req.headers.get("if-none-match") || "").replace(/^W\//, "") || null;
+  const d = await readText(p.dataPath, known);
   if (!d) return json(404, { error: "not_found" });
+  if (d.same) return new Response(null, { status: 304, headers: { "cache-control": "no-store", etag: d.etag, "x-sync-etag": d.etag } });
   // Vercel's CDN may rewrite the standard ETag header (for example to a weak W/ form
   // when it compresses), so the version tag also travels in our own header.
   return new Response(d.text, { status: 200, headers: { "content-type": "application/json", "cache-control": "no-store, no-transform", etag: d.etag, "x-sync-etag": d.etag } });

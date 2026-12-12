@@ -16,6 +16,7 @@ import { parseQuick as parseQuickText } from "./lib/quickadd.js";
 import { isRestDay, hGoal, hCount, hDone, streak as habitStreak, bestStreak as habitBest } from "./lib/habits.js";
 import { normData, mergeData } from "./lib/merge.js";
 import { totpCode } from "./lib/totp.js";
+import { pruneRepeatCopies } from "./lib/prune.js";
 if (/Android/i.test(navigator.userAgent)) document.documentElement.classList.add("android");
 
 (() => {
@@ -586,8 +587,14 @@ function enterApp(){
   prefs.name = S.d.profile.name; savePrefs();
   renderSide(); go(S.view || "dashboard"); bump();
   quickRefresh().then(() => { if (S.key && S.view === "settings") render(); });
+  pruneOld();
   if (syncCfg()) setTimeout(() => syncNow(), 300);
   remLast = ""; scheduleReminders(); showMissed();
+}
+// Old completed copies of repeating tasks are dropped after 90 days (see lib/prune.js).
+function pruneOld(){
+  const r = pruneRepeatCopies(S.d.tasks);
+  if (r.removed){ S.d.tasks = r.tasks; save(); }
 }
 const isPhone = () => matchMedia("(max-width: 760px)").matches;
 function openDrawer(){ $("app").classList.add("drawer-open"); $("side").querySelector(".nav[aria-current=page], .nav")?.focus(); }
@@ -1014,7 +1021,7 @@ function setStatus(x, st){
   if (x.status === st) return;
   if (st === "done" && x.rep && x.due){
     // Keep a completed copy for history, then roll the repeating task forward.
-    S.d.tasks.push(Object.assign(JSON.parse(JSON.stringify(x)), {id:uid(), status:"done", doneAt:now(), rep:"", updated:now()}));
+    S.d.tasks.push(Object.assign(JSON.parse(JSON.stringify(x)), {id:uid(), of:x.id, status:"done", doneAt:now(), rep:"", updated:now()}));
     x.due = nextDue(x.due, x.rep); x.status = "todo"; x.doneAt = null; (x.subs||[]).forEach(s => s.done = false); x.updated = now();
     log("Tasks","completed",x.title); toast(`Done. Next one: ${dueText(x.due, x.time)}`);
     return;
@@ -2020,6 +2027,7 @@ function parseSyncCode(s){
   return m ? {server:m[1].replace(/\/+$/,""), id:m[2], token:m[3]} : null;
 }
 const syncErr = e => ({sync_offline:"Offline. Will sync when you're back online.", sync_unauthorized:"The sync server didn't accept this device's sync code.",
+  sync_too_large:"Your vault is too big for the sync server (about 4 MB). Move large notes or attachments out, then sync again.",
   sync_other_vault:"That sync code belongs to a different vault.", sync_not_found:"Nothing has been synced with that code yet. Turn on sync on your other device first.",
   wrong_secret:"That's not the master password for the synced vault."})[errText(e) || e] || errText(e) || "Sync failed.";
 
@@ -2038,9 +2046,10 @@ async function syncNow(manual){
     for (let tries = 0; tries < 4; tries++){
       if (!S.key) return;
       const st = JSON.parse((await api("local_get", {key:"sync"})) || "null") || {};
-      const pulled = await api("sync_pull", {server:c.server, id:c.id, token:c.token});
+      // The relay answers 304 (data:null) when the copy is still the one we last saw.
+      const pulled = await api("sync_pull", {server:c.server, id:c.id, token:c.token, known:st.base ? st.etag || null : null});
       let next = S.d;
-      if (pulled && pulled.etag !== st.etag){
+      if (pulled && pulled.data != null && pulled.etag !== st.etag){
         const remote = migrate(JSON.parse(pulled.data));
         next = migrate(mergeData(st.base ? JSON.parse(st.base) : null, S.d, remote));
         if (normData(next) !== normData(S.d)){

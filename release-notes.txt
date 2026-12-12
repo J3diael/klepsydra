@@ -1,4 +1,5 @@
 # One line per version, shown in the app's "Update available" banner.
+0.13.1: Lighter sync: when nothing changed, the vault is no longer downloaded again. Completed copies of repeating tasks are cleared after 90 days. A clear message if your vault grows past the sync limit (about 4 MB).
 0.13.0: Behind the scenes: the date, quick-add, habit, merge and 2FA code logic now has its own automated tests that run on every build. No visible changes.
 0.12.3: On PC, copied passwords and codes stay out of Windows clipboard history (Win+V) and cloud clipboard. World clocks: pick your own cities, or hide the card.
 0.12.2: Sync setup by QR code: show it on one device and scan it with your phone. Settings → About now lists exactly what ever leaves your device, and automatic update checks can be turned off.

@@ -100,9 +100,12 @@ fn vault_reset(state: State<AppState>) -> CmdResult<()> {
 
 // ---------- sync (through your own relay; it only ever sees locked data) ----------
 #[derive(serde::Serialize)]
-struct Pulled { etag: String, data: String }
+struct Pulled { etag: String, data: Option<String> }
 #[derive(serde::Serialize)]
 struct Pushed { conflict: bool, etag: String }
+
+/// Vercel functions refuse request bodies over 4.5 MB, so a bigger vault can't be uploaded.
+const SYNC_MAX_BYTES: usize = 4_400_000;
 
 fn sync_url(server: &str, id: &str) -> CmdResult<String> {
     if !server.starts_with("https://") || !id.chars().all(|c| c.is_ascii_hexdigit()) || id.len() != 32 {
@@ -112,11 +115,17 @@ fn sync_url(server: &str, id: &str) -> CmdResult<String> {
 }
 fn offline() -> String { "sync_offline".into() }
 
-/// GET the locked copy. Ok(None) = nothing uploaded yet.
-fn http_get(url: String, token: String) -> CmdResult<Option<(String, String)>> {
-    match ureq::get(&url).set("Authorization", &format!("Bearer {token}")).timeout(std::time::Duration::from_secs(30)).call() {
-        Ok(r) => { let etag = r.header("x-sync-etag").or(r.header("etag")).unwrap_or("").trim_start_matches("W/").to_string(); Ok(Some((etag, r.into_string().map_err(|_| offline())?))) }
-        Err(ureq::Error::Status(404, _)) => Ok(None),
+enum Got { Missing, Same(String), Body(String, String) }
+
+/// GET the locked copy. With `known`, the relay answers 304 when nothing changed, so the
+/// (possibly large) copy is neither downloaded nor decrypted again.
+fn http_get(url: String, token: String, known: Option<String>) -> CmdResult<Got> {
+    let mut req = ureq::get(&url).set("Authorization", &format!("Bearer {token}")).timeout(std::time::Duration::from_secs(30));
+    if let Some(k) = known.as_deref().filter(|k| !k.is_empty()) { req = req.set("If-None-Match", k); }
+    match req.call() {
+        Ok(r) if r.status() == 304 => Ok(Got::Same(known.unwrap_or_default())),
+        Ok(r) => { let etag = r.header("x-sync-etag").or(r.header("etag")).unwrap_or("").trim_start_matches("W/").to_string(); Ok(Got::Body(etag, r.into_string().map_err(|_| offline())?)) }
+        Err(ureq::Error::Status(404, _)) => Ok(Got::Missing),
         Err(ureq::Error::Status(401, _)) => Err("sync_unauthorized".into()),
         Err(ureq::Error::Status(code, _)) => Err(format!("The sync server answered {code}.")),
         Err(_) => Err(offline()),
@@ -124,12 +133,13 @@ fn http_get(url: String, token: String) -> CmdResult<Option<(String, String)>> {
 }
 
 #[tauri::command]
-async fn sync_pull(state: State<'_, AppState>, server: String, id: String, token: String) -> CmdResult<Option<Pulled>> {
+async fn sync_pull(state: State<'_, AppState>, server: String, id: String, token: String, known: Option<String>) -> CmdResult<Option<Pulled>> {
     let url = sync_url(&server, &id)?;
-    let got = tauri::async_runtime::spawn_blocking(move || http_get(url, token)).await.map_err(|e| e.to_string())??;
+    let got = tauri::async_runtime::spawn_blocking(move || http_get(url, token, known)).await.map_err(|e| e.to_string())??;
     match got {
-        None => Ok(None),
-        Some((etag, body)) => Ok(Some(Pulled { etag, data: with(&state, |v| v.sync_open(body.as_bytes()))? })),
+        Got::Missing => Ok(None),
+        Got::Same(etag) => Ok(Some(Pulled { etag, data: None })),
+        Got::Body(etag, body) => Ok(Some(Pulled { etag, data: Some(with(&state, |v| v.sync_open(body.as_bytes()))?) })),
     }
 }
 
@@ -137,6 +147,7 @@ async fn sync_pull(state: State<'_, AppState>, server: String, id: String, token
 async fn sync_push(state: State<'_, AppState>, server: String, id: String, token: String, data: String, etag: Option<String>) -> CmdResult<Pushed> {
     let url = sync_url(&server, &id)?;
     let body = with(&state, |v| v.sync_envelope(&data))?;
+    if body.len() > SYNC_MAX_BYTES { return Err("sync_too_large".into()); }
     tauri::async_runtime::spawn_blocking(move || {
         let mut req = ureq::put(&url).set("Authorization", &format!("Bearer {token}")).set("Content-Type", "application/json")
             .timeout(std::time::Duration::from_secs(60));
@@ -148,6 +159,7 @@ async fn sync_push(state: State<'_, AppState>, server: String, id: String, token
             }
             Err(ureq::Error::Status(412, _)) => Ok(Pushed { conflict: true, etag: String::new() }),
             Err(ureq::Error::Status(401, _)) => Err("sync_unauthorized".into()),
+            Err(ureq::Error::Status(413, _)) => Err("sync_too_large".into()),
             Err(ureq::Error::Status(code, _)) => Err(format!("The sync server answered {code}.")),
             Err(_) => Err(offline()),
         }
@@ -158,8 +170,8 @@ async fn sync_push(state: State<'_, AppState>, server: String, id: String, token
 #[tauri::command]
 async fn sync_join(state: State<'_, AppState>, server: String, id: String, token: String, password: String) -> CmdResult<String> {
     let url = sync_url(&server, &id)?;
-    let got = tauri::async_runtime::spawn_blocking(move || http_get(url, token)).await.map_err(|e| e.to_string())??;
-    let (_, body) = got.ok_or_else(|| "sync_not_found".to_string())?;
+    let got = tauri::async_runtime::spawn_blocking(move || http_get(url, token, None)).await.map_err(|e| e.to_string())??;
+    let Got::Body(_, body) = got else { return Err("sync_not_found".into()) };
     with(&state, |v| v.join_json(body.as_bytes(), &password))
 }
 
