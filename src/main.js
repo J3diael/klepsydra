@@ -22,7 +22,7 @@ const STATUSES = [["todo","To Do"],["doing","In Progress"],["done","Completed"]]
 const PRIOS = [["","None"],["low","Low"],["med","Medium"],["high","High"]];
 const CLOCKS = [["Manila","Asia/Manila"],["Tokyo","Asia/Tokyo"],["London","Europe/London"],["New York","America/New_York"]];
 const VIEWS = [
-  ["dashboard","Dashboard"],["tasks","Tasks"],["focus","Focus"],["habits","Habits"],["calendar","Calendar"],
+  ["dashboard","Today"],["tasks","Tasks"],["focus","Focus"],["habits","Habits"],["calendar","Calendar"],
   ["journal","Journal"],["notes","Notes"],["vault","Vault"],["auth","2FA codes"],["income","Income"],["budget","Budget"],
   ["subs","Subscriptions"],["folders","Folders"],["favorites","Favorites"],
   ["generator","Generator"],["activity","Activity"],["settings","Settings"]
@@ -572,6 +572,14 @@ function renderSide(){
     h("button",{class:"iconbtn", type:"button", title:"Menu", "aria-label":"Open menu", onclick:openDrawer, html:svgIcon("menu", 22)}),
     h("div",{class:"tb-title"}, icon(S.view, 18), h("span",null, pageLabel(S.view))),
     h("button",{class:"iconbtn", type:"button", title:"Lock", "aria-label":"Lock", onclick:() => lock(), html:svgIcon("lock", 20)}));
+  renderTabs();
+}
+// Phone: bottom tabs for the four most-used pages; "More" opens the full menu.
+const TABS = ["dashboard","tasks","habits","vault"];
+function renderTabs(){
+  const more = !TABS.includes(S.view);
+  $("tabbar").replaceChildren(...TABS.map(id => h("button",{class:"tab", type:"button", "aria-current": S.view===id ? "page" : null, onclick:() => go(id)}, icon(id, 22), h("span",null, pageLabel(id)))),
+    h("button",{class:"tab", type:"button", "aria-current": more ? "page" : null, "aria-haspopup":"true", onclick:openDrawer}, icon("more", 22), h("span",null, more ? pageLabel(S.view) : "More")));
 }
 $("scrim").onclick = closeDrawer;
 document.addEventListener("keydown", e => { if (e.key === "Escape" && $("app").classList.contains("drawer-open")) closeDrawer(); });
@@ -681,77 +689,90 @@ function favBtn(obj, onChange){
     onclick: async ev => { ev.stopPropagation(); obj.fav = !obj.fav; await save(); onChange(); }}, h("span",{class: obj.fav ? "star" : "muted"}, obj.fav ? "★" : "☆"));
 }
 
-/* ================= DASHBOARD ================= */
+/* ================= TODAY (home) ================= */
+function backupState(){
+  const d = S.d, lb = d.meta.lastBackup, days = lb ? Math.floor((now()-lb)/86400000) : null;
+  return {lb, days, ok: !!lb && (days < 7 || d.meta.updated <= lb)};
+}
 function vDashboard(){
   const d = S.d, t = todayStr(), hr = new Date().getHours();
   const greet = hr < 12 ? "Good morning" : hr < 18 ? "Good afternoon" : "Good evening";
-  const open = d.tasks.filter(x => x.status !== "done");
-  const overdue = open.filter(x => x.due && x.due < t).sort((a,b) => a.due.localeCompare(b.due));
-  const in7 = ymd(addDays(new Date(),7));
-  const upcoming = open.filter(x => x.due && x.due >= t && x.due <= in7).sort((a,b) => a.due.localeCompare(b.due));
   const cur = d.settings.currency, ym = t.slice(0,7);
-  const monthInc = d.income.filter(i => i.currency===cur && i.date?.startsWith(ym)).reduce((s,i)=>s+i.amount,0);
-  const monthSpent = d.expenses.filter(x => x.currency===cur && x.date?.startsWith(ym)).reduce((s,x)=>s+x.amount,0);
+  const due = d.tasks.filter(x => x.status !== "done" && x.due && x.due <= t).sort((a,b) => a.due.localeCompare(b.due) || (a.time||"99").localeCompare(b.time||"99"));
+  const doneToday = d.tasks.filter(x => x.status === "done" && x.doneAt && ymd(new Date(x.doneAt)) === t);
+  const in7 = ymd(addDays(new Date(),7));
+  const next = d.tasks.filter(x => x.status !== "done" && x.due > t && x.due <= in7).sort((a,b) => a.due.localeCompare(b.due)).slice(0,5);
+  const monthInc = d.income.filter(i => i.currency===cur && i.date?.startsWith(ym)).reduce((a,i)=>a+i.amount,0);
+  const monthSpent = d.expenses.filter(x => x.currency===cur && x.date?.startsWith(ym)).reduce((a,x)=>a+x.amount,0);
   const focusToday = d.focus.filter(f => ymd(new Date(f.at)) === t).reduce((a,f)=>a+f.mins,0);
-  const habitsDone = d.habits.filter(x => hDone(x, t)).length;
-  const activeSubs = d.subs.filter(s => s.active !== false);
-  const subsMonthly = activeSubs.filter(s => s.currency===cur).reduce((a,s)=>a+perMonth(s),0);
-  const renewals = activeSubs.filter(s => daysUntil(s.next) <= 7).sort((a,b) => a.next.localeCompare(b.next));
-  const weak = d.logins.filter(l => l.pw && strength(l.pw).score <= 1).length;
-  const leakedN = d.logins.filter(l => l.breach?.count > 0).length, checkedN = d.logins.filter(l => l.breach).length;
-  const reused = reusedSet(), reusedN = d.logins.filter(l => reused.has(l.pw)).length;
-  const lb = d.meta.lastBackup, days = lb ? Math.floor((now()-lb)/86400000) : null;
-  const backupOk = lb && (days < 7 || d.meta.updated <= lb);
+  const renewals = d.subs.filter(s => s.active !== false && daysUntil(s.next) <= 7).sort((a,b) => a.next.localeCompare(b.next));
+  const bk = backupState();
 
+  const row = x => {
+    const done = x.status === "done";
+    return h("li",{class:"trow"+(done ? " done" : "")},
+      h("input",{type:"checkbox", checked:done, "aria-label":(done ? "Mark not done: " : "Mark done: ")+x.title,
+        onchange: async e => { setStatus(x, e.target.checked ? "done" : "todo"); await save(); bump(); render(); }}),
+      h("button",{class:"tt", type:"button", onclick:() => editTask(x, render)},
+        h("div",{class:"name"}, x.title),
+        h("div",{class:"due"+(!done && x.due < t ? " over" : "")}, done ? "Done" : x.due < t ? "Overdue · "+fmtDate(x.due) : (x.time ? dueText(x.due, x.time) : "Today"))),
+      prioDot(x.priority));
+  };
+  const card = (title, ...kids) => h("section",{class:"card", "aria-label":title}, h("h2",null,title), kids);
+  return h("div",null,
+    head(`${greet}, ${d.profile.name}`, h("span",{class:"muted small"}, new Date().toLocaleDateString(undefined,{weekday:"long",month:"long",day:"numeric"}))),
+    bk.ok ? null : h("div",{class:"banner", role:"note"}, h("span",{class:"grow"}, bk.lb ? `Your last backup was ${bk.days} day(s) ago and you've made changes since.` : "You don't have a backup yet. If this device breaks, a backup is the only way back."),
+      h("button",{class:"btn sm primary", type:"button", onclick:downloadBackup},"Save backup now")),
+    h("div",{class:"grid g2"},
+      card(due.length ? `Today · ${due.length} to do` : "Today",
+        due.length || doneToday.length ? h("ul",{class:"tlist"}, [...due, ...doneToday].map(row)) : h("p",{class:"muted"},"Nothing due today. Nice."),
+        next.length ? h("div",null, h("div",{class:"small muted", style:"margin:.75rem 0 .25rem;font-weight:600"},"Coming up"), h("ul",{class:"tlist"}, next.map(x => h("li",{class:"trow"},
+          h("button",{class:"tt", type:"button", onclick:() => editTask(x, render)}, h("div",{class:"name"}, x.title), h("div",{class:"due"}, dueText(x.due, x.time))), prioDot(x.priority))))) : null,
+        h("div",{class:"row", style:"margin-top:.5rem"}, h("button",{class:"btn sm", type:"button", onclick:() => editTask(null, render, {due:todayStr()})},"+ Task for today"), h("button",{class:"btn sm ghost", type:"button", onclick:() => go("tasks")},"All tasks"))),
+      card("Habits today",
+        isRest(t) ? h("p",{class:"muted"},"Sunday is your rest day.") : d.habits.length ? h("ul",{class:"list"}, d.habits.map(x => h("li",{class:"li"},
+          h("button",{class:"hbig sm", type:"button", "aria-label":`${x.name}: ${hCount(x,t)} of ${hGoal(x)} today. Tap to add one.`, onclick: async () => { await tapHabit(x,t); render(); }}, ring(x, t, 30)),
+          h("div",{class:"grow"}, h("div",{class:"name"}, x.name), h("div",{class:"meta"}, `🔥 ${streak(x)} day streak`, hGoal(x) > 1 ? ` · ${hCount(x,t)}/${hGoal(x)} today` : ""))))) : h("p",{class:"muted"},"No habits yet."),
+        h("button",{class:"btn sm", type:"button", onclick:() => go("habits")}, d.habits.length ? "Open habits" : "+ Habit")),
+      card("Focus",
+        h("div",{class:"row"}, h("div",{class:"grow"}, h("div",{style:"font-size:1.4rem;font-weight:700"}, focusToday >= 60 ? `${Math.floor(focusToday/60)}h ${focusToday%60}m` : `${focusToday}m`), h("div",{class:"small muted"},"focused today")),
+          h("button",{class:"btn primary", type:"button", onclick:() => go("focus")},"Start focus"))),
+      card("Renewals this week",
+        renewals.length ? h("ul",{class:"list"}, renewals.map(s => h("li",{class:"li"}, avatar(s.name, s.url||s.name), h("div",{class:"grow"}, h("div",{class:"name"}, s.name), h("div",{class:"meta", style: daysUntil(s.next) <= 1 ? "color:var(--danger)" : ""}, dueLabel(s.next))),
+          h("strong",null, money(s.amount,s.currency))))) : h("p",{class:"muted"},"Nothing renews in the next 7 days."),
+        h("div",{class:"row small muted", style:"margin-top:.5rem"}, h("span",{class:"grow"}, `This month: ${money(monthInc,cur)} in · ${money(monthSpent,cur)} spent`), h("button",{class:"btn sm ghost", type:"button", onclick:() => go("budget")},"Budget"))),
+      worldClocks())
+  );
+}
+function worldClocks(){
   const clocks = h("div",{class:"grid", style:"grid-template-columns:repeat(2,1fr);gap:.5rem"});
   const tick = () => clocks.replaceChildren(...CLOCKS.map(([n,z]) => h("div",null,
     h("div",{class:"small muted"},n),
     h("div",{style:"font-weight:650;font-size:1.05rem"}, new Date().toLocaleTimeString(undefined,{timeZone:z,hour:"numeric",minute:"2-digit"})),
     h("div",{class:"small muted"}, new Date().toLocaleDateString(undefined,{timeZone:z,weekday:"short",month:"short",day:"numeric"})))));
   tick(); S.ui.clockT = setInterval(tick, 20000);
-
-  const taskLine = x => h("li",{class:"li clickable", onclick:() => editTask(x, render)},
-    prioDot(x.priority), h("div",{class:"grow"}, h("div",{class:"name"},x.title), h("div",{class:"due"+(x.due<t?" over":"")}, x.due < t ? "Overdue · "+fmtDate(x.due) : fmtDate(x.due))));
-  const protect = [
-    [backupOk, backupOk ? `Backup ${days===0?"made today":days+" day(s) ago"}` : lb ? `Last backup ${days} day(s) ago, changes since` : "No backup yet"],
-    [true, "Recovery code is set"],
+  return h("section",{class:"card"}, h("h2",null,"World clocks"), clocks);
+}
+// Vault page: how well the passwords and the vault itself are protected.
+function vaultHealth(){
+  const d = S.d, bk = backupState();
+  const weak = d.logins.filter(l => l.pw && strength(l.pw).score <= 1).length;
+  const leakedN = d.logins.filter(l => l.breach?.count > 0).length, checkedN = d.logins.filter(l => l.breach).length;
+  const reused = reusedSet(), reusedN = d.logins.filter(l => reused.has(l.pw)).length;
+  const items = [
+    [bk.ok, bk.ok ? `Backup ${bk.days===0 ? "made today" : bk.days+" day(s) ago"}` : bk.lb ? `Last backup ${bk.days} day(s) ago, changes since` : "No backup yet"],
     [d.settings.autoLock > 0, d.settings.autoLock ? `Auto-lock after ${d.settings.autoLock} min` : "Auto-lock is off"],
     [weak === 0, weak ? `${weak} weak password(s)` : "No weak passwords"],
     [reusedN === 0, reusedN ? `${reusedN} login(s) share a password` : "No reused passwords"],
     [leakedN === 0 && checkedN > 0, leakedN ? `${leakedN} password(s) found in data leaks` : checkedN ? "No leaked passwords found" : "Passwords not checked for leaks yet"]
   ];
-  return h("div",null,
-    head(`${greet}, ${d.profile.name}`, h("span",{class:"muted small"}, new Date().toLocaleDateString(undefined,{weekday:"long",month:"long",day:"numeric"}))),
-    h("div",{class:"grid g4", style:"margin-bottom:1rem"},
-      stat(d.logins.length,"Saved logins",() => go("vault")),
-      stat(d.notes.length,"Notes",() => go("notes")),
-      stat(open.length, overdue.length ? `Open tasks · ${overdue.length} overdue` : "Open tasks",() => go("tasks")),
-      stat(money(monthInc,cur),"Income this month",() => go("income")),
-      stat(money(monthSpent,cur),"Spent this month",() => go("budget")),
-      stat(focusToday >= 60 ? `${Math.floor(focusToday/60)}h ${focusToday%60}m` : `${focusToday}m`,"Focus today",() => go("focus")),
-      stat(`${habitsDone}/${d.habits.length}`,"Habits done today",() => go("habits")),
-      stat(money(subsMonthly,cur),"Subscriptions per month",() => go("subs"))),
-    h("div",{class:"grid g2"},
-      h("div",{class:"card"}, h("h2",null,"Overdue and next 7 days"),
-        overdue.length+upcoming.length ? h("ul",{class:"list"}, [...overdue, ...upcoming].slice(0,8).map(taskLine)) : h("p",{class:"muted"},"Nothing due. Nice."),
-        h("button",{class:"btn sm", type:"button", onclick:() => editTask(null, render)},"+ Task")),
-      h("div",{class:"card"}, h("h2",null,"Vault protection"),
-        h("ul",{class:"list"}, protect.map(([ok,txt]) => h("li",{class:"li"}, h("span",{style:`color:${ok?"var(--ok)":"var(--danger)"};font-weight:700`}, ok?"✓":"!"), txt))),
-        h("div",{class:"row"}, !backupOk ? h("button",{class:"btn sm primary", type:"button", onclick:downloadBackup},"Save backup now") : null,
-          d.logins.length ? h("button",{class:"btn sm", type:"button", onclick:runBreachCheck},"Check for leaks") : null)),
-      h("div",{class:"card"}, h("h2",null,"Recent logins"),
-        d.logins.length ? h("ul",{class:"list"}, [...d.logins].sort((a,b)=>b.updated-a.updated).slice(0,5).map(l => h("li",{class:"li"}, avatar(l.name,l.url||l.name), h("div",{class:"grow"}, h("div",{class:"name"},l.name), h("div",{class:"meta"},l.user||host(l.url))),
-          h("button",{class:"btn sm", type:"button", onclick:() => copy(l.pw,"Password")},"Copy password")))) : h("p",{class:"muted"},"No logins yet.")),
-      h("div",{class:"card"}, h("h2",null,"Habits today"),
-        d.habits.length ? h("ul",{class:"list"}, d.habits.map(x => h("li",{class:"li"},
-          h("button",{class:"hbig sm", type:"button", disabled: isRest(t) ? true : null, "aria-label":x.name, onclick: async () => { await tapHabit(x,t); render(); }}, ring(x, t, 30)),
-          h("div",{class:"grow"}, h("div",{class:"name"}, x.name), h("div",{class:"meta"}, `🔥 ${streak(x)} day streak`, hGoal(x) > 1 ? ` · ${hCount(x,t)}/${hGoal(x)} today` : ""))))) : h("p",{class:"muted"},"No habits yet."),
-        h("button",{class:"btn sm", type:"button", onclick:() => go("habits")}, d.habits.length ? "Open habits" : "+ Habit")),
-      h("div",{class:"card"}, h("h2",null,"Renewals this week"),
-        renewals.length ? h("ul",{class:"list"}, renewals.map(s => h("li",{class:"li"}, h("div",{class:"grow"}, h("div",{class:"name"}, s.name), h("div",{class:"meta", style: daysUntil(s.next) <= 1 ? "color:var(--danger)" : ""}, dueLabel(s.next))),
-          h("strong",null, money(s.amount,s.currency))))) : h("p",{class:"muted"},"Nothing renews in the next 7 days.")),
-      h("div",{class:"card"}, h("h2",null,"World clocks"), clocks))
-  );
+  const bad = items.filter(([ok]) => !ok).length;
+  const open = S.ui.healthOpen ?? bad > 0;
+  return h("details",{class:"card", style:"margin-bottom:1rem", open: open || null, ontoggle:e => { S.ui.healthOpen = e.target.open; }},
+    h("summary",{style:"cursor:pointer;font-weight:650"}, bad ? `Vault health · ${bad} thing(s) to fix` : "Vault health · all good"),
+    h("ul",{class:"list", style:"margin-top:.5rem"}, items.map(([ok,txt]) => h("li",{class:"li"}, h("span",{style:`color:${ok?"var(--ok)":"var(--danger)"};font-weight:700`, "aria-label": ok ? "Good" : "Needs attention"}, ok?"✓":"!"), txt))),
+    h("div",{class:"row"}, !bk.ok ? h("button",{class:"btn sm primary", type:"button", onclick:downloadBackup},"Save backup now") : null,
+      d.logins.length ? h("button",{class:"btn sm", type:"button", onclick:runBreachCheck},"Check for leaks") : null));
 }
 function stat(n,l,onclick){ return h("button",{class:"card stat clickable", type:"button", style:"text-align:left", onclick}, h("div",{class:"n"},n), h("div",{class:"l"},l)); }
 
@@ -781,7 +802,7 @@ function vVault(){
   }
   draw();
   return h("div",null, head("Vault", h("button",{class:"btn", type:"button", onclick:runBreachCheck},"Check for leaks"), h("button",{class:"btn primary", type:"button", onclick:() => editLogin(null)},"+ Add login")),
-    h("div",{class:"toolbar"}, search, fsel, favT, lay), listBox);
+    vaultHealth(), h("div",{class:"toolbar"}, search, fsel, favT, lay), listBox);
 }
 function editLogin(l, preset){
   const isNew = !l; l = l || Object.assign({name:"", url:"", user:"", pw:"", tags:[], folderId:S.ui.folder && S.ui.folder!=="__none" ? S.ui.folder : "", fav:false, notes:""}, preset||{});
