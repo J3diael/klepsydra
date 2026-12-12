@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open as openFileDialog, save as saveFileDialog } from "@tauri-apps/plugin-dialog";
 import { readTextFile, writeTextFile } from "@tauri-apps/plugin-fs";
-import { openUrl } from "@tauri-apps/plugin-opener";
+import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
 import "./style.css";
 import { version as APP_VERSION } from "../package.json";
@@ -468,14 +468,26 @@ function claudeSection(sec){
     h("div",{class:"row"}, icon("sync"), h("span",{class:"grow", style:"font-weight:600"}, on ? "On" : "Off"),
       h("button",{class:"btn sm"+(on ? "" : " primary"), type:"button", onclick: async () => { prefs.mcp = !on; savePrefs(); await mcpSync(); log("Security", prefs.mcp ? "turned on" : "turned off", "Claude connector"); await save(); render(); }}, on ? "Turn off" : "Turn on")),
     on ? h("div",{style:"margin-top:.75rem"},
-      h("button",{class:"btn", type:"button", onclick: async () => {
-        try { const files = await api("mcp_setup"); openDialog(close => h("div",null, h("h2",null,"Claude Desktop is set up"),
-            h("ol",null, h("li",null,"Quit Claude Desktop completely (right-click its icon near the clock → Quit), then open it again."), h("li",null,"Ask Claude something like: \"What's on my Klepsydra today?\" or \"Add 'buy rice' to my tasks tomorrow.\""), h("li",null,"The first time, Claude asks for permission to use Klepsydra. Choose Allow.")),
-            h("p",{class:"hint"},"Saved to: "+files.join(", ")),
-            h("div",{class:"row", style:"justify-content:flex-end"}, h("button",{class:"btn primary", type:"button", onclick:close},"OK"))));
-        } catch (e) { toast("Couldn't set up Claude Desktop: " + (errText(e) || "unknown error")); }
-      }}, "Set up Claude Desktop"),
-      h("p",{class:"hint"},"Don't have it yet? Get Claude Desktop from claude.ai/download, sign in, then press this button.")) : null);
+      h("p",{class:"small", style:"margin:0 0 .5rem"}, h("b",null,"Easiest: "), "make the Klepsydra extension, then drag it into Claude Desktop → Settings → Desktop app → Extensions."),
+      h("div",{class:"row"},
+        h("button",{class:"btn primary", type:"button", onclick: async e => {
+          const b = e.currentTarget; b.disabled = true; b.textContent = "Making…";
+          try { const path = await api("mcp_extension"); revealItemInDir(path).catch(() => {});
+            openDialog(close => h("div",null, h("h2",null,"Klepsydra extension saved"),
+              h("p",{class:"small"}, "Saved as ", h("span",{class:"mono"}, path), ". A folder window opened with it selected."),
+              h("ol",null, h("li",null,"In Claude Desktop, open Settings → Desktop app → Extensions."), h("li",null,"Drag Klepsydra.mcpb from the folder window onto the box that says \"Drag .MCPB or .DXT files here\"."), h("li",null,"Click Install, then make sure it's switched on."), h("li",null,"Start a new chat (not inside a project) and ask: \"What's on my Klepsydra today?\"")),
+              h("div",{class:"row", style:"justify-content:flex-end"}, h("button",{class:"btn primary", type:"button", onclick:close},"OK"))));
+          } catch (err) { toast("Couldn't make the extension: " + (errText(err) || "unknown error")); }
+          finally { b.disabled = false; b.textContent = "Make Claude extension"; }
+        }}, "Make Claude extension"),
+        h("button",{class:"btn", type:"button", onclick: async () => {
+          try { const files = await api("mcp_setup"); openDialog(close => h("div",null, h("h2",null,"Added to Claude Desktop's settings"),
+              h("ol",null, h("li",null,"Quit Claude Desktop completely (right-click its icon near the clock → Quit), then open it again."), h("li",null,"Start a new chat (not inside a project) and ask: \"What's on my Klepsydra today?\""), h("li",null,"If Klepsydra still isn't under Settings → Desktop app → Local MCP servers, use Make Claude extension instead.")),
+              h("p",{class:"hint", style:"overflow-wrap:anywhere"},"Saved to: "+files.join(", ")),
+              h("div",{class:"row", style:"justify-content:flex-end"}, h("button",{class:"btn primary", type:"button", onclick:close},"OK"))));
+          } catch (e) { toast("Couldn't set up Claude Desktop: " + (errText(e) || "unknown error")); }
+        }}, "Add to Claude settings instead")),
+      h("p",{class:"hint"},"Don't have it yet? Get Claude Desktop from claude.ai/download and sign in first.")) : null);
 }
 
 /* ================= restore / import ================= */

@@ -42,6 +42,7 @@ input[type=range]{width:100%;accent-color:var(--accent)}
 .btn{display:inline-flex;align-items:center;justify-content:center;gap:.35rem;padding:.55rem .95rem;border-radius:8px;border:1px solid var(--line);background:var(--panel);cursor:pointer;min-height:2.6rem;white-space:nowrap}
 .btn:hover{border-color:var(--muted)}
 .btn.primary{background:var(--accent);color:var(--accent-ink);border-color:var(--accent);font-weight:600}
+.btn:disabled{opacity:.45;cursor:not-allowed}
 .btn.danger{color:var(--danger)}
 .btn.sm{padding:.3rem .65rem;min-height:2.1rem;font-size:.85rem}
 .btn.ghost{border-color:transparent;background:transparent}

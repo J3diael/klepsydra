@@ -26,7 +26,8 @@ fn pending() -> &'static Mutex<HashMap<u64, mpsc::Sender<Value>>> {
 /// Where the app tells the bridge how to reach it.
 pub fn info_path() -> Option<PathBuf> {
     #[cfg(windows)]
-    let base = std::env::var_os("APPDATA").map(PathBuf::from);
+    let base = std::env::var_os("APPDATA").map(PathBuf::from)
+        .or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("AppData").join("Roaming")));
     #[cfg(target_os = "macos")]
     let base = std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support"));
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -176,6 +177,17 @@ pub fn setup_claude_desktop() -> Result<Vec<String>, String> {
     #[cfg(windows)]
     {
         if let Some(a) = std::env::var_os("APPDATA") { targets.push(PathBuf::from(a).join("Claude").join("claude_desktop_config.json")); }
+        // Newer Claude Desktop builds keep settings in %LOCALAPPDATA%\Claude-Data\<package>\.
+        if let Some(l) = std::env::var_os("LOCALAPPDATA") {
+            if let Ok(rd) = std::fs::read_dir(PathBuf::from(&l).join("Claude-Data")) {
+                for e in rd.flatten() {
+                    let f = e.path().join("claude_desktop_config.json");
+                    if f.exists() || e.path().is_dir() { targets.push(f); }
+                }
+            }
+            let f = PathBuf::from(&l).join("Claude-Data").join("claude_desktop_config.json");
+            if f.exists() { targets.push(f); }
+        }
         // Microsoft Store install keeps its own copy.
         if let Some(l) = std::env::var_os("LOCALAPPDATA") {
             if let Ok(rd) = std::fs::read_dir(PathBuf::from(l).join("Packages")) {
@@ -198,13 +210,59 @@ pub fn setup_claude_desktop() -> Result<Vec<String>, String> {
         let mut cfg: Value = std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| json!({}));
         if !cfg.is_object() { return Err(format!("{} isn't valid JSON; fix or delete it first.", path.display())); }
         if !cfg["mcpServers"].is_object() { cfg["mcpServers"] = json!({}); }
-        cfg["mcpServers"]["klepsydra"] = json!({"command": exe.display().to_string(), "args": ["--mcp"]});
+        cfg["mcpServers"]["klepsydra"] = json!({"command": exe.display().to_string(), "args": ["--mcp"], "env": bridge_env()});
         if let Some(dir) = path.parent() { std::fs::create_dir_all(dir).map_err(|e| e.to_string())?; }
         if path.exists() { let _ = std::fs::copy(path, path.with_extension("json.bak")); }
         std::fs::write(path, serde_json::to_string_pretty(&cfg).unwrap()).map_err(|e| e.to_string())?;
         written.push(path.display().to_string());
     }
     Ok(written)
+}
+
+/// Environment the bridge needs to find the running app, even when Claude starts it with a bare env.
+fn bridge_env() -> Value {
+    let mut env = serde_json::Map::new();
+    for k in ["APPDATA", "USERPROFILE", "HOME", "XDG_DATA_HOME"] {
+        if let Some(v) = std::env::var_os(k) { env.insert(k.into(), json!(v.to_string_lossy())); }
+    }
+    Value::Object(env)
+}
+
+/// Builds Klepsydra.mcpb, a Claude Desktop extension you drag into Settings → Extensions.
+/// It carries a copy of this program, which only ever runs as the connector bridge.
+pub fn make_extension(dest_dir: &std::path::Path) -> Result<PathBuf, String> {
+    use std::io::Write as _;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe_bytes = std::fs::read(&exe).map_err(|e| e.to_string())?;
+    let bin = if cfg!(windows) { "server/klepsydra.exe" } else { "server/klepsydra" };
+    let tool_list: Vec<Value> = tools().as_array().unwrap().iter().map(|t| json!({"name": t["name"], "description": t["description"]})).collect();
+    let manifest = json!({
+        "manifest_version": "0.3",
+        "name": "klepsydra",
+        "display_name": "Klepsydra",
+        "version": env!("CARGO_PKG_VERSION"),
+        "description": "Your Klepsydra tasks, habits, notes, journal and money, while the app is open and unlocked on this PC. Never passwords or 2FA codes.",
+        "author": {"name": "JEDIAEL"},
+        "homepage": "https://github.com/J3diael/klepsydra",
+        "icon": "icon.png",
+        "server": {"type": "binary", "entry_point": bin,
+                   "mcp_config": {"command": format!("${{__dirname}}/{bin}"), "args": ["--mcp"], "env": bridge_env()}},
+        "tools": tool_list,
+        "compatibility": {"platforms": [if cfg!(windows) { "win32" } else if cfg!(target_os = "macos") { "darwin" } else { "linux" }]}
+    });
+    std::fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
+    let path = dest_dir.join("Klepsydra.mcpb");
+    let file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
+    let mut z = zip::ZipWriter::new(file);
+    let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    z.start_file("manifest.json", opts).map_err(|e| e.to_string())?;
+    z.write_all(serde_json::to_string_pretty(&manifest).unwrap().as_bytes()).map_err(|e| e.to_string())?;
+    z.start_file("icon.png", opts).map_err(|e| e.to_string())?;
+    z.write_all(include_bytes!("../icons/128x128.png")).map_err(|e| e.to_string())?;
+    z.start_file(bin, opts.unix_permissions(0o755)).map_err(|e| e.to_string())?;
+    z.write_all(&exe_bytes).map_err(|e| e.to_string())?;
+    z.finish().map_err(|e| e.to_string())?;
+    Ok(path)
 }
 
 #[cfg(test)]
@@ -245,6 +303,14 @@ mod tests {
         let info: Value = serde_json::from_str(&std::fs::read_to_string(info_path().unwrap()).unwrap()).unwrap();
         let r = ureq::post(&format!("http://127.0.0.1:{}/call", info["port"])).set("x-klepsydra-token", "nope").send_string("{}").unwrap().into_string().unwrap();
         assert!(r.contains("forbidden"));
+        let ext = make_extension(&dir.join("out")).unwrap();
+        let mut zr = zip::ZipArchive::new(std::fs::File::open(&ext).unwrap()).unwrap();
+        let mut m = String::new();
+        zr.by_name("manifest.json").unwrap().read_to_string(&mut m).unwrap();
+        let mv: Value = serde_json::from_str(&m).unwrap();
+        if let Some(o) = std::env::var_os("MCPB_OUT") { std::fs::copy(&ext, o).unwrap(); }
+        assert_eq!(mv["server"]["type"], "binary");
+        assert!(zr.by_name(mv["server"]["entry_point"].as_str().unwrap()).is_ok());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

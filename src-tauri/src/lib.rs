@@ -268,6 +268,18 @@ fn mcp_reply(_id: u64, _result: serde_json::Value) {}
 #[cfg(desktop)]
 #[tauri::command]
 async fn mcp_setup() -> CmdResult<Vec<String>> { mcp::setup_claude_desktop() }
+
+/// Saves Klepsydra.mcpb (a Claude Desktop extension) to Downloads and returns its path.
+#[cfg(desktop)]
+#[tauri::command]
+async fn mcp_extension(app: tauri::AppHandle) -> CmdResult<String> {
+    let dir = app.path().download_dir().or_else(|_| app.path().desktop_dir()).map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || mcp::make_extension(&dir)).await.map_err(|e| e.to_string())?
+        .map(|p| p.display().to_string())
+}
+#[cfg(not(desktop))]
+#[tauri::command]
+async fn mcp_extension() -> CmdResult<String> { Err("Only on PC.".into()) }
 #[cfg(not(desktop))]
 #[tauri::command]
 async fn mcp_setup() -> CmdResult<Vec<String>> { Err("Only on PC.".into()) }
@@ -387,7 +399,7 @@ pub fn run() {
             vault_backup_text, vault_restore_text, vault_reset, breach_range,
             sync_pull, sync_push, sync_join, local_get, local_set, update_check, update_install,
             quick_status, quick_enable_key, quick_unlock_key, quick_disable, hello_enable, hello_unlock,
-            mcp_set, mcp_reply, mcp_setup
+            mcp_set, mcp_reply, mcp_setup, mcp_extension
         ])
         .run(tauri::generate_context!())
         .expect("error while running Klepsydra");
