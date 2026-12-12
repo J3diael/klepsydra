@@ -11,6 +11,11 @@ import { version as APP_VERSION } from "../package.json";
 import { biometricCipher, checkStatus as bioStatus } from "@tauri-apps/plugin-biometric";
 import { svgIcon } from "./icons.js";
 import { BRANDS, TILES } from "./brands.js";
+import { pad, ymd, todayStr, parseYmd, addDays, mondayOf, daysUntil, nextDue } from "./lib/dates.js";
+import { parseQuick as parseQuickText } from "./lib/quickadd.js";
+import { isRestDay, hGoal, hCount, hDone, streak as habitStreak, bestStreak as habitBest } from "./lib/habits.js";
+import { normData, mergeData } from "./lib/merge.js";
+import { totpCode } from "./lib/totp.js";
 if (/Android/i.test(navigator.userAgent)) document.documentElement.classList.add("android");
 
 (() => {
@@ -41,11 +46,6 @@ const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
 const rand = n => crypto.getRandomValues(new Uint8Array(n));
 const uid = () => (crypto.randomUUID ? crypto.randomUUID() : b64(rand(12)));
 const now = () => Date.now();
-const pad = n => String(n).padStart(2,"0");
-const ymd = d => `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`;
-const todayStr = () => ymd(new Date());
-const parseYmd = s => { const [y,m,d] = s.split("-").map(Number); return new Date(y, m-1, d); };
-const addDays = (d,n) => { const x = new Date(d); x.setDate(x.getDate()+n); return x; };
 const fmtDate = s => s ? parseYmd(s).toLocaleDateString(undefined,{month:"short",day:"numeric",year: parseYmd(s).getFullYear()!==new Date().getFullYear()?"numeric":undefined}) : "";
 const fmtTime = t => new Date(t).toLocaleString(undefined,{month:"short",day:"numeric",hour:"numeric",minute:"2-digit"});
 const money = (n,c) => { try { return new Intl.NumberFormat(undefined,{style:"currency",currency:c||"PHP",maximumFractionDigits:2}).format(n||0); } catch { return (c||"")+" "+(n||0).toFixed(2); } };
@@ -1002,70 +1002,8 @@ function vNotes(){
 /* ================= TASKS (merged with the Klepsydra to-do app) ================= */
 const prioDot = p => p ? h("span",{class:"pdot", style:`background:var(--p-${p})`, title:`${({high:"High",med:"Medium",low:"Low"})[p]} priority`}) : null;
 const REP = {"":"Never", daily:"Every day", weekdays:"Every weekday", weekly:"Every week", monthly:"Every month", yearly:"Every year"};
-const WD = ["sun","mon","tue","wed","thu","fri","sat"], MON = ["jan","feb","mar","apr","may","jun","jul","aug","sep","oct","nov","dec"];
-const WDRE = "(monday|mon|tuesday|tues|tue|wednesday|wed|thursday|thurs|thu|friday|fri|saturday|sat|sunday|sun)";
-function nextWd(i){ const d = new Date(); return ymd(addDays(d, (i - d.getDay() + 7) % 7)); }
-function mkDate(mo, day, yr){ const n = new Date(); const y = yr ? (+yr < 100 ? 2000 + +yr : +yr) : n.getFullYear(); let d = new Date(y, mo, day); if (!yr && ymd(d) < todayStr()) d = new Date(y+1, mo, day); return ymd(d); }
 const listById = id => S.d.lists.find(l => l.id === id);
-// "Pay rent tomorrow 3pm !high #home ^Bills every month" → structured task
-// Short date words (tom, sun, sat, mon…) are also ordinary words or names, so they only count at
-// the very end of the text or right after on/next/by/this. Full words (tomorrow, saturday) count anywhere.
-// `skip` holds parts the person tapped to keep as plain text: date, time, rep, prio, tags, list.
-const WD_FULL = "(monday|tuesday|wednesday|thursday|friday|saturday|sunday)", WD_SHORT = "(mon|tues|tue|wed|thurs|thu|fri|sat|sun)";
-const shortRe = tok => new RegExp(`\\s(?:(?:on|next|by|this)\\s+${tok}(?=\\s)|${tok}(?=\\s*$))`, "i");
-function parseQuick(raw, skip){
-  skip = skip || new Set();
-  let s = " " + raw + " "; const o = {due:"", time:"", priority:"", tags:[], list:"", newList:"", rep:"", found:[]};
-  const cut = re => { const m = s.match(re); if (m) s = s.replace(m[0], " "); return m; };
-  const wdIndex = w => WD.indexOf(w.slice(0,3).toLowerCase());
-  let m;
-  if (!skip.has("rep")){
-    if (cut(/\s(every\s?day|daily)(?=\s)/i)) o.rep = "daily";
-    else if (cut(/\severy\s+weekdays?(?=\s)/i)) o.rep = "weekdays";
-    else if ((m = cut(new RegExp("\\severy\\s+"+WDRE+"(?=\\s)","i")))){ o.rep = "weekly"; o.due = nextWd(wdIndex(m[1])); }
-    else if (cut(/\s(every\s+week|weekly)(?=\s)/i)) o.rep = "weekly";
-    else if (cut(/\s(every\s+month|monthly)(?=\s)/i)) o.rep = "monthly";
-    else if (cut(/\s(every\s+year|yearly)(?=\s)/i)) o.rep = "yearly";
-    if (o.rep) o.found.push("rep");
-  }
-  if (!skip.has("prio") && (m = cut(/\s!(high|h|medium|med|m|low|l|1|2|3)(?=\s)/i))){ o.priority = {high:"high",h:"high","1":"high",medium:"med",med:"med",m:"med","2":"med",low:"low",l:"low","3":"low"}[m[1].toLowerCase()]; o.found.push("prio"); }
-  if (!skip.has("tags")){ while ((m = cut(/\s#([^\s#]+)(?=\s)/))) if (!o.tags.includes(m[1])) o.tags.push(m[1]); if (o.tags.length) o.found.push("tags"); }
-  if (!skip.has("list") && (m = cut(/\s\^([^\s]+)(?=\s)/))){ const L = S.d.lists.find(l => l.name.toLowerCase().replace(/\s+/g,"") === m[1].toLowerCase()); if (L) o.list = L.id; else o.newList = m[1]; o.found.push("list"); }
-  if (!skip.has("time")){
-    if ((m = cut(/\s(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s?(am|pm)(?=\s)/i))){ const hh = (+m[1]) % 12 + (m[3].toLowerCase()==="pm" ? 12 : 0); o.time = pad(hh)+":"+(m[2]||"00"); }
-    else if ((m = cut(/\s(?:at\s+)?([01]?\d|2[0-3]):([0-5]\d)(?=\s)/))) o.time = pad(+m[1])+":"+m[2];
-    else if (cut(/\s(at\s+)?noon(?=\s)/i)) o.time = "12:00";
-    if (!skip.has("date") && cut(/\stonight(?=\s)/i)){ o.due = todayStr(); o.time = o.time || "20:00"; }
-    if (o.time) o.found.push("time");
-  }
-  if (!skip.has("date") && !o.due){
-    if (cut(/\s(?:on\s+|by\s+)?today(?=\s)/i) || cut(shortRe("tod"))) o.due = todayStr();
-    else if (cut(/\s(?:on\s+|by\s+)?tomorrow(?=\s)/i) || cut(shortRe("(?:tmrw|tmr|tom)"))) o.due = ymd(addDays(new Date(),1));
-    else if (cut(/\snext\s+week(?=\s)/i)) o.due = ymd(addDays(new Date(),7));
-    else if ((m = cut(/\sin\s+(\d+)\s+(days?|weeks?)(?=\s)/i))) o.due = ymd(addDays(new Date(), +m[1]*(m[2][0].toLowerCase()==="w" ? 7 : 1)));
-    else if ((m = cut(new RegExp("\\s(?:on\\s+|next\\s+|by\\s+|this\\s+)?"+WD_FULL+"(?=\\s)","i"))) || (m = cut(shortRe(WD_SHORT)))) o.due = nextWd(wdIndex(m[1] || m[2]));
-    else if ((m = cut(/\s(?:on\s+|by\s+)?(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?(?=\s)/))) o.due = mkDate(+m[1]-1, +m[2], m[3]);
-    else if ((m = cut(new RegExp("\\s(?:on\\s+|by\\s+)?("+MON.join("|")+")[a-z]*\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?(?=\\s)","i")))) o.due = mkDate(MON.indexOf(m[1].toLowerCase()), +m[2]);
-    else if ((m = cut(new RegExp("\\s(?:on\\s+|by\\s+)?(\\d{1,2})(?:st|nd|rd|th)?\\s+("+MON.join("|")+")[a-z]*(?=\\s)","i")))) o.due = mkDate(MON.indexOf(m[2].toLowerCase()), +m[1]);
-    if (o.due) o.found.push("date");
-  }
-  if (o.time && !o.due){ const n = new Date(), [hh,mi] = o.time.split(":").map(Number); o.due = (hh*60+mi <= n.getHours()*60+n.getMinutes()) ? ymd(addDays(n,1)) : todayStr(); }
-  if (o.rep && !o.due) o.due = todayStr();
-  o.title = s.trim().replace(/\s+/g," ");
-  return o;
-}
-function nextDue(d, rep){
-  let x = parseYmd(d); const day = x.getDate();
-  const step = () => {
-    if (rep === "daily") x = addDays(x,1);
-    else if (rep === "weekdays"){ do x = addDays(x,1); while (x.getDay() === 0 || x.getDay() === 6); }
-    else if (rep === "weekly") x = addDays(x,7);
-    else if (rep === "monthly"){ x = new Date(x.getFullYear(), x.getMonth()+1, 1); x.setDate(Math.min(day, new Date(x.getFullYear(), x.getMonth()+1, 0).getDate())); }
-    else if (rep === "yearly") x = new Date(x.getFullYear()+1, x.getMonth(), x.getDate());
-  };
-  step(); while (ymd(x) < todayStr()) step();
-  return ymd(x);
-}
+const parseQuick = (raw, skip) => parseQuickText(raw, skip, S.d.lists);
 function dueText(due, time){
   if (!due) return time || "";
   const t = todayStr(), tm = ymd(addDays(new Date(),1)), yd = ymd(addDays(new Date(),-1));
@@ -1683,24 +1621,9 @@ function vFocus(){
 /* ================= HABITS ================= */
 // Week runs Monday to Saturday by default (Sunday is a rest day that never breaks a streak).
 const habitWeek = () => S.d.settings.habitWeek === 7 ? 7 : 6;
-const isRest = day => habitWeek() === 6 && parseYmd(day).getDay() === 0;
-const hGoal = x => Math.max(1, +x.goal || 1);
-const hCount = (x, day) => +x.log[day] || 0;           // older entries store 1
-const hDone = (x, day) => hCount(x, day) >= hGoal(x);
-const mondayOf = d => { const x = new Date(d); x.setHours(0,0,0,0); x.setDate(x.getDate() - (x.getDay()+6)%7); return x; };
-function streak(x){
-  let d = new Date(); const t = ymd(d);
-  if (isRest(t) || !hDone(x, t)) d = addDays(d, -1);
-  let n = 0;
-  for (let i = 0; i < 4000; i++, d = addDays(d, -1)){ const s = ymd(d); if (isRest(s)) continue; if (!hDone(x, s)) break; n++; }
-  return n;
-}
-function bestStreak(x){
-  const ds = Object.keys(x.log).filter(s => hDone(x, s)).sort(); if (!ds.length) return 0;
-  let best = 0, cur = 0; const t = todayStr();
-  for (let d = parseYmd(ds[0]); ymd(d) <= t; d = addDays(d, 1)){ const s = ymd(d); if (isRest(s)) continue; if (hDone(x, s)){ cur++; best = Math.max(best, cur); } else if (s !== t) cur = 0; }
-  return best;
-}
+const isRest = day => isRestDay(day, habitWeek());
+const streak = x => habitStreak(x, habitWeek());
+const bestStreak = x => habitBest(x, habitWeek());
 async function setHabit(x, day, n){
   const was = hDone(x, day);
   n = Math.max(0, Math.min(hGoal(x), n)); x.updated = now();
@@ -1910,7 +1833,7 @@ function editBudgets(){
 const CYCLES = [["weekly","Weekly"],["monthly","Monthly"],["quarterly","Every 3 months"],["yearly","Yearly"]];
 const perMonth = s => s.amount * ({weekly:52/12, monthly:1, quarterly:1/3, yearly:1/12}[s.cycle] || 1);
 function nextDate(s){ const d = parseYmd(s.next); if (s.cycle==="weekly") d.setDate(d.getDate()+7); else if (s.cycle==="quarterly") d.setMonth(d.getMonth()+3); else if (s.cycle==="yearly") d.setFullYear(d.getFullYear()+1); else d.setMonth(d.getMonth()+1); return ymd(d); }
-function daysUntil(ds){ return Math.round((parseYmd(ds) - parseYmd(todayStr()))/86400000); }
+
 function dueLabel(ds){ const n = daysUntil(ds); return n < 0 ? `${-n} day(s) overdue` : n === 0 ? "Renews today" : n === 1 ? "Renews tomorrow" : `Renews in ${n} days · ${fmtDate(ds)}`; }
 async function markPaid(s){
   S.d.expenses.push({id:uid(), item:s.name, amount:s.amount, currency:s.currency, category:"Subscriptions", date:todayStr(), notes:"Subscription payment", subId:s.id, created:now(), updated:now()});
@@ -1989,20 +1912,6 @@ function parseTotp(raw){
   secret = secret.toUpperCase().replace(/[\s-]/g,"").replace(/=+$/,"");
   if (!/^[A-Z2-7]{16,}$/.test(secret) || ![6,7,8].includes(digits) || period < 10 || period > 120) return null;
   return {secret, digits, period, algo, issuer:issuer.trim(), account:account.trim()};
-}
-function base32(s){
-  const A = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"; let bits = 0, val = 0; const out = [];
-  for (const c of s){ val = (val << 5) | A.indexOf(c); bits += 5; if (bits >= 8){ out.push((val >>> (bits-8)) & 255); bits -= 8; } }
-  return new Uint8Array(out);
-}
-async function totpCode(cfg, t = now()){
-  const counter = Math.floor(t/1000/cfg.period), msg = new Uint8Array(8);
-  let c = counter; for (let i = 7; i >= 0; i--){ msg[i] = c & 255; c = Math.floor(c/256); }
-  const key = await crypto.subtle.importKey("raw", base32(cfg.secret), {name:"HMAC", hash:cfg.algo}, false, ["sign"]);
-  const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, msg));
-  const o = mac[mac.length-1] & 15;
-  const bin = ((mac[o] & 127) << 24) | (mac[o+1] << 16) | (mac[o+2] << 8) | mac[o+3];
-  return String(bin % 10 ** cfg.digits).padStart(cfg.digits, "0");
 }
 const secsLeft = cfg => cfg.period - Math.floor(now()/1000) % cfg.period;
 const fmtCode = c => c.length === 6 ? c.slice(0,3)+" "+c.slice(3) : c;
@@ -2115,57 +2024,6 @@ const syncErr = e => ({sync_offline:"Offline. Will sync when you're back online.
   wrong_secret:"That's not the master password for the synced vault."})[errText(e) || e] || errText(e) || "Sync failed.";
 
 // ---- merging ----
-const jsonEq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-const normData = d => d ? JSON.stringify(Object.assign({}, d, {meta:Object.assign({}, d.meta, {updated:0})})) : "";
-const stamp = x => (x && (x.updated || x.doneAt || x.created || x.at || x.t)) || 0;
-function newer(y, z){
-  const w = stamp(z) > stamp(y) ? z : y, o = w === z ? y : z;
-  if (w.log && o.log && typeof w.log === "object" && !Array.isArray(w.log)) return Object.assign({}, w, {log:Object.assign({}, o.log, w.log)});
-  return w;
-}
-function mergeList(B, L, R){
-  const idx = a => new Map((a||[]).filter(x => x && x.id != null).map(x => [x.id, x]));
-  const b = idx(B), l = idx(L), r = idx(R), out = [], seen = new Set();
-  const pick = id => {
-    const x = b.get(id), y = l.get(id), z = r.get(id);
-    if (jsonEq(y, z)) return y;
-    if (!x) return !y ? z : !z ? y : newer(y, z);   // added on one or both sides
-    if (jsonEq(y, x)) return z;                      // only the other device changed (or deleted) it
-    if (jsonEq(z, x)) return y;                      // only this device changed (or deleted) it
-    if (!y) return z; if (!z) return y;              // an edit beats a delete
-    return newer(y, z);                              // both edited: the latest edit wins
-  };
-  for (const id of [...l.keys(), ...r.keys()]) if (!seen.has(id)){ seen.add(id); const v = pick(id); if (v) out.push(v); }
-  for (const x of (L||[])) if (!x || x.id == null) out.push(x);
-  return out;
-}
-function mergeObj(B, L, R){
-  const out = {};
-  for (const k of new Set([...Object.keys(L||{}), ...Object.keys(R||{})])){
-    const b = B?.[k], l = L?.[k], r = R?.[k];
-    const v = jsonEq(l, b) ? r : l;
-    if (v !== undefined) out[k] = v;
-  }
-  return out;
-}
-function mergeLog(L, R){
-  const key = e => `${e.t}|${e.mod}|${e.act}|${e.name}`, m = new Map();
-  for (const e of [...(L||[]), ...(R||[])]) if (e) m.set(key(e), e);
-  return [...m.values()].sort((a,b) => b.t - a.t).slice(0, 400);
-}
-function mergeData(B, L, R){
-  B = B || {}; const out = {};
-  for (const k of new Set([...Object.keys(L), ...Object.keys(R)])){
-    const b = B[k], l = L[k], r = R[k];
-    if (k === "log") out[k] = mergeLog(l, r);
-    else if (Array.isArray(l) || Array.isArray(r)) out[k] = mergeList(b, l, r);
-    else if (l && r && typeof l === "object" && typeof r === "object") out[k] = mergeObj(b, l, r);
-    else out[k] = jsonEq(l, b) ? r : (l === undefined ? r : l);
-  }
-  out.sync = L.sync;
-  out.meta = Object.assign({}, out.meta, {updated:Math.max(L.meta?.updated||0, R.meta?.updated||0)});
-  return out;
-}
 
 // ---- the sync loop ----
 function setSyncStatus(s){ SY.status = s; const el = $("sync-st"); if (el) el.textContent = s; }

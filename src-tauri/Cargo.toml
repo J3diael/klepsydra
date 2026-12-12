@@ -1,6 +1,6 @@
 [package]
 name = "klepsydra"
-version = "0.12.3"
+version = "0.13.0"
 description = "Klepsydra: a private, offline Life OS"
 authors = ["JEDIAEL"]
 edition = "2021"

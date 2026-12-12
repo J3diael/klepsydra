@@ -32,9 +32,12 @@ jobs:
       - name: Install frontend packages
         run: npm ci
 
-      - name: Test the encrypted vault engine
+      - name: Unit tests (app logic)
+        run: npx vitest run
+
+      - name: Unit tests (vault, reminders, updates, connector)
         working-directory: src-tauri
-        run: cargo test --lib --release vault
+        run: cargo test --lib --release
 
       - name: Build installer and publish release
         uses: tauri-apps/tauri-action@v0
