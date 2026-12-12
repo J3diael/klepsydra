@@ -1,4 +1,5 @@
 # One line per version, shown in the app's "Update available" banner.
+0.9.2: Quick add no longer mistakes words like "Tom", "sun" or "Sat" for dates (tap a chip to keep any part as text), backups are only marked done once the file is really saved, and Claude asks which task or list you mean instead of guessing.
 0.9.1: Claude connector fix: one-click Claude extension to drag into Claude Desktop, and support for Claude's newer settings folder.
 0.9.0: Connect Claude Desktop on your PC (Settings → Claude connector) so Claude can add and check your tasks, habits, notes, journal and money. Passwords are never shared.
 0.8.1: Fingerprint unlock is offered right after you log in, the top bar stays the same size, and Habits is redesigned with a Monday to Saturday week and counters (like 8 glasses of water).

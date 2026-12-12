@@ -240,3 +240,6 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
 .hcell.today{background:var(--accent-soft)}
 .hcell:disabled{cursor:default;opacity:.5}
 .hdot{width:6px;height:6px;border-radius:50%;background:var(--line)}
+.qchip{border:0;cursor:pointer;font:inherit;font-size:.72rem}
+.qchip:hover{background:var(--accent-soft);color:var(--ink)}
+.qchip.off{text-decoration:line-through;opacity:.7}

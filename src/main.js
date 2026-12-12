@@ -341,10 +341,21 @@ async function mcpSync(){ try { Object.assign(MC, await api("mcp_set", {on: mcpO
 const lc = v => String(v ?? "").trim().toLowerCase();
 const dayOk = v => /^\d{4}-\d{2}-\d{2}$/.test(String(v||""));
 const listName = id => S.d.lists.find(l => l.id === id)?.name || "";
-const listId = name => { if (!name) return ""; const n = lc(name); let L = S.d.lists.find(l => lc(l.name) === n);
-  if (!L){ L = {id:uid(), name:String(name).trim(), color:FOLDER_COLORS[S.d.lists.length % FOLDER_COLORS.length]}; S.d.lists.push(L); } return L.id; };
+const listId = (name, create) => { if (!name) return ""; const n = lc(name); let L = S.d.lists.find(l => lc(l.name) === n);
+  if (!L){
+    if (!create) throw `There's no list called "${String(name).trim()}". Existing lists: ${S.d.lists.map(l => l.name).join(", ") || "(none)"}. Pass create_list: true to make a new one.`;
+    L = {id:uid(), name:String(name).trim(), color:FOLDER_COLORS[S.d.lists.length % FOLDER_COLORS.length]}; S.d.lists.push(L); }
+  return L.id; };
 const taskOut = x => ({id:x.id, title:x.title, due:x.due||null, time:x.time||null, priority:x.priority||null, list:listName(x.list)||null, tags:x.tags||[], repeats:x.rep||null, done:x.status==="done", notes:x.desc||undefined});
-const findBy = (arr, id, name, key) => arr.find(x => x.id === id) || (name ? (arr.find(x => lc(x[key]) === lc(name)) || arr.find(x => lc(x[key]).includes(lc(name)))) : null);
+// Strict matching for Claude: an id, else one exact name (any case), else one unique substring. Anything else is an error listing the candidates.
+function findOne(arr, id, name, key, what){
+  if (id){ const x = arr.find(y => y.id === id); if (x) return x; }
+  const q = lc(name ?? id); if (!q) throw `Say which ${what} (a name or an id).`;
+  const exact = arr.filter(y => lc(y[key]) === q); if (exact.length === 1) return exact[0];
+  const hits = exact.length ? exact : arr.filter(y => lc(y[key]).includes(q)); if (hits.length === 1) return hits[0];
+  if (!hits.length) throw `No ${what} matches "${name ?? id}".`;
+  throw `"${name ?? id}" matches ${hits.length} ${what}s. Call again with one id: ` + hits.slice(0,20).map(y => `${y[key]} (id ${y.id})`).join("; ");
+}
 function habitOut(x){ const t = todayStr(), mon = mondayOf(new Date());
   return {id:x.id, name:x.name, times_per_day:hGoal(x), today:hCount(x,t), done_today:hDone(x,t), streak:streak(x), best_streak:bestStreak(x),
     this_week: Object.fromEntries([...Array(habitWeek())].map((_,i) => { const d = ymd(addDays(mon,i)); return [d, hCount(x,d)]; }))}; }
@@ -374,8 +385,8 @@ const MCP_TOOLS = {
   },
   async add_task(a){
     const o = parseQuick(String(a.text||"")); if (!o.title) throw "The task needs a title.";
-    if (o.newList) o.list = listId(o.newList);
-    if (a.list) o.list = listId(a.list);
+    const mk = a.create_list === true;
+    if (a.list) o.list = listId(a.list, mk); else if (o.newList) o.list = listId(o.newList, mk);
     if (dayOk(a.due)) o.due = a.due;
     if (/^\d{1,2}:\d{2}$/.test(a.time||"")) o.time = a.time.padStart(5,"0");
     if (a.priority != null) o.priority = {high:"high",med:"med",medium:"med",low:"low"}[lc(a.priority)] || "";
@@ -384,7 +395,7 @@ const MCP_TOOLS = {
     return {added:taskOut(x)};
   },
   async complete_task(a){
-    const x = findBy(S.d.tasks.filter(t => t.status!=="done"), a.id, a.title, "title"); if (!x) throw "No open task matches that.";
+    const x = findOne(S.d.tasks.filter(t => t.status!=="done"), a.id, a.title, "title", "open task");
     setStatus(x, "done"); await save(); return {completed:x.title, next_due: x.status==="todo" ? x.due : null};
   },
   async update_task(a){
@@ -393,13 +404,13 @@ const MCP_TOOLS = {
     if (a.due !== undefined) x.due = dayOk(a.due) ? a.due : "";
     if (a.time !== undefined) x.time = /^\d{1,2}:\d{2}$/.test(a.time||"") ? a.time.padStart(5,"0") : "";
     if (a.priority !== undefined) x.priority = {high:"high",med:"med",medium:"med",low:"low"}[lc(a.priority)] || "";
-    if (a.list !== undefined) x.list = listId(a.list);
+    if (a.list !== undefined) x.list = listId(a.list, a.create_list === true);
     if (a.notes !== undefined) x.desc = String(a.notes);
     x.updated = now(); log("Claude","updated task",x.title); await save(); return {updated:taskOut(x)};
   },
   list_habits(){ return {week: habitWeek()===6 ? "Monday to Saturday" : "Monday to Sunday", rest_day_today:isRest(todayStr()), habits:S.d.habits.map(habitOut)}; },
   async check_habit(a){
-    const x = findBy(S.d.habits, a.habit, a.habit, "name"); if (!x) throw `No habit called "${a.habit}".`;
+    const x = findOne(S.d.habits, a.habit, a.habit, "name", "habit");
     const day = dayOk(a.date) ? a.date : todayStr(); if (day > todayStr()) throw "Can't check in a future day.";
     await setHabit(x, day, Number.isInteger(a.count) ? a.count : hCount(x, day) + 1);
     log("Claude","checked habit",x.name); return habitOut(x);
@@ -872,31 +883,47 @@ function nextWd(i){ const d = new Date(); return ymd(addDays(d, (i - d.getDay() 
 function mkDate(mo, day, yr){ const n = new Date(); const y = yr ? (+yr < 100 ? 2000 + +yr : +yr) : n.getFullYear(); let d = new Date(y, mo, day); if (!yr && ymd(d) < todayStr()) d = new Date(y+1, mo, day); return ymd(d); }
 const listById = id => S.d.lists.find(l => l.id === id);
 // "Pay rent tomorrow 3pm !high #home ^Bills every month" → structured task
-function parseQuick(raw){
-  let s = " " + raw + " "; const o = {due:"", time:"", priority:"", tags:[], list:"", newList:"", rep:""};
+// Short date words (tom, sun, sat, mon…) are also ordinary words or names, so they only count at
+// the very end of the text or right after on/next/by/this. Full words (tomorrow, saturday) count anywhere.
+// `skip` holds parts the person tapped to keep as plain text: date, time, rep, prio, tags, list.
+const WD_FULL = "(monday|tuesday|wednesday|thursday|friday|saturday|sunday)", WD_SHORT = "(mon|tues|tue|wed|thurs|thu|fri|sat|sun)";
+const shortRe = tok => new RegExp(`\\s(?:(?:on|next|by|this)\\s+${tok}(?=\\s)|${tok}(?=\\s*$))`, "i");
+function parseQuick(raw, skip){
+  skip = skip || new Set();
+  let s = " " + raw + " "; const o = {due:"", time:"", priority:"", tags:[], list:"", newList:"", rep:"", found:[]};
   const cut = re => { const m = s.match(re); if (m) s = s.replace(m[0], " "); return m; };
+  const wdIndex = w => WD.indexOf(w.slice(0,3).toLowerCase());
   let m;
-  if (cut(/\s(every\s?day|daily)(?=\s)/i)) o.rep = "daily";
-  else if (cut(/\severy\s+weekdays?(?=\s)/i)) o.rep = "weekdays";
-  else if ((m = cut(new RegExp("\\severy\\s+"+WDRE+"(?=\\s)","i")))){ o.rep = "weekly"; o.due = nextWd(WD.indexOf(m[1].slice(0,3).toLowerCase())); }
-  else if (cut(/\s(every\s+week|weekly)(?=\s)/i)) o.rep = "weekly";
-  else if (cut(/\s(every\s+month|monthly)(?=\s)/i)) o.rep = "monthly";
-  else if (cut(/\s(every\s+year|yearly)(?=\s)/i)) o.rep = "yearly";
-  if ((m = cut(/\s!(high|h|medium|med|m|low|l|1|2|3)(?=\s)/i))) o.priority = {high:"high",h:"high","1":"high",medium:"med",med:"med",m:"med","2":"med",low:"low",l:"low","3":"low"}[m[1].toLowerCase()];
-  while ((m = cut(/\s#([^\s#]+)(?=\s)/))) if (!o.tags.includes(m[1])) o.tags.push(m[1]);
-  if ((m = cut(/\s\^([^\s]+)(?=\s)/))){ const L = S.d.lists.find(l => l.name.toLowerCase().replace(/\s+/g,"") === m[1].toLowerCase()); if (L) o.list = L.id; else o.newList = m[1]; }
-  if ((m = cut(/\s(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s?(am|pm)(?=\s)/i))){ const hh = (+m[1]) % 12 + (m[3].toLowerCase()==="pm" ? 12 : 0); o.time = pad(hh)+":"+(m[2]||"00"); }
-  else if ((m = cut(/\s(?:at\s+)?([01]?\d|2[0-3]):([0-5]\d)(?=\s)/))) o.time = pad(+m[1])+":"+m[2];
-  else if (cut(/\s(at\s+)?noon(?=\s)/i)) o.time = "12:00";
-  if (cut(/\stonight(?=\s)/i)){ o.due = todayStr(); o.time = o.time || "20:00"; }
-  if (cut(/\s(today|tod)(?=\s)/i)) o.due = todayStr();
-  else if (cut(/\s(tomorrow|tmr|tmrw|tom)(?=\s)/i)) o.due = ymd(addDays(new Date(),1));
-  else if (cut(/\snext\s+week(?=\s)/i)) o.due = ymd(addDays(new Date(),7));
-  else if ((m = cut(/\sin\s+(\d+)\s+(days?|weeks?)(?=\s)/i))) o.due = ymd(addDays(new Date(), +m[1]*(m[2][0].toLowerCase()==="w" ? 7 : 1)));
-  else if ((m = cut(new RegExp("\\s(?:on\\s+|next\\s+)?"+WDRE+"(?=\\s)","i")))) o.due = nextWd(WD.indexOf(m[1].slice(0,3).toLowerCase()));
-  else if ((m = cut(/\s(?:on\s+)?(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?(?=\s)/))) o.due = mkDate(+m[1]-1, +m[2], m[3]);
-  else if ((m = cut(new RegExp("\\s(?:on\\s+)?("+MON.join("|")+")[a-z]*\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?(?=\\s)","i")))) o.due = mkDate(MON.indexOf(m[1].toLowerCase()), +m[2]);
-  else if ((m = cut(new RegExp("\\s(?:on\\s+)?(\\d{1,2})(?:st|nd|rd|th)?\\s+("+MON.join("|")+")[a-z]*(?=\\s)","i")))) o.due = mkDate(MON.indexOf(m[2].toLowerCase()), +m[1]);
+  if (!skip.has("rep")){
+    if (cut(/\s(every\s?day|daily)(?=\s)/i)) o.rep = "daily";
+    else if (cut(/\severy\s+weekdays?(?=\s)/i)) o.rep = "weekdays";
+    else if ((m = cut(new RegExp("\\severy\\s+"+WDRE+"(?=\\s)","i")))){ o.rep = "weekly"; o.due = nextWd(wdIndex(m[1])); }
+    else if (cut(/\s(every\s+week|weekly)(?=\s)/i)) o.rep = "weekly";
+    else if (cut(/\s(every\s+month|monthly)(?=\s)/i)) o.rep = "monthly";
+    else if (cut(/\s(every\s+year|yearly)(?=\s)/i)) o.rep = "yearly";
+    if (o.rep) o.found.push("rep");
+  }
+  if (!skip.has("prio") && (m = cut(/\s!(high|h|medium|med|m|low|l|1|2|3)(?=\s)/i))){ o.priority = {high:"high",h:"high","1":"high",medium:"med",med:"med",m:"med","2":"med",low:"low",l:"low","3":"low"}[m[1].toLowerCase()]; o.found.push("prio"); }
+  if (!skip.has("tags")){ while ((m = cut(/\s#([^\s#]+)(?=\s)/))) if (!o.tags.includes(m[1])) o.tags.push(m[1]); if (o.tags.length) o.found.push("tags"); }
+  if (!skip.has("list") && (m = cut(/\s\^([^\s]+)(?=\s)/))){ const L = S.d.lists.find(l => l.name.toLowerCase().replace(/\s+/g,"") === m[1].toLowerCase()); if (L) o.list = L.id; else o.newList = m[1]; o.found.push("list"); }
+  if (!skip.has("time")){
+    if ((m = cut(/\s(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s?(am|pm)(?=\s)/i))){ const hh = (+m[1]) % 12 + (m[3].toLowerCase()==="pm" ? 12 : 0); o.time = pad(hh)+":"+(m[2]||"00"); }
+    else if ((m = cut(/\s(?:at\s+)?([01]?\d|2[0-3]):([0-5]\d)(?=\s)/))) o.time = pad(+m[1])+":"+m[2];
+    else if (cut(/\s(at\s+)?noon(?=\s)/i)) o.time = "12:00";
+    if (!skip.has("date") && cut(/\stonight(?=\s)/i)){ o.due = todayStr(); o.time = o.time || "20:00"; }
+    if (o.time) o.found.push("time");
+  }
+  if (!skip.has("date") && !o.due){
+    if (cut(/\s(?:on\s+|by\s+)?today(?=\s)/i) || cut(shortRe("tod"))) o.due = todayStr();
+    else if (cut(/\s(?:on\s+|by\s+)?tomorrow(?=\s)/i) || cut(shortRe("(?:tmrw|tmr|tom)"))) o.due = ymd(addDays(new Date(),1));
+    else if (cut(/\snext\s+week(?=\s)/i)) o.due = ymd(addDays(new Date(),7));
+    else if ((m = cut(/\sin\s+(\d+)\s+(days?|weeks?)(?=\s)/i))) o.due = ymd(addDays(new Date(), +m[1]*(m[2][0].toLowerCase()==="w" ? 7 : 1)));
+    else if ((m = cut(new RegExp("\\s(?:on\\s+|next\\s+|by\\s+|this\\s+)?"+WD_FULL+"(?=\\s)","i"))) || (m = cut(shortRe(WD_SHORT)))) o.due = nextWd(wdIndex(m[1] || m[2]));
+    else if ((m = cut(/\s(?:on\s+|by\s+)?(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?(?=\s)/))) o.due = mkDate(+m[1]-1, +m[2], m[3]);
+    else if ((m = cut(new RegExp("\\s(?:on\\s+|by\\s+)?("+MON.join("|")+")[a-z]*\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?(?=\\s)","i")))) o.due = mkDate(MON.indexOf(m[1].toLowerCase()), +m[2]);
+    else if ((m = cut(new RegExp("\\s(?:on\\s+|by\\s+)?(\\d{1,2})(?:st|nd|rd|th)?\\s+("+MON.join("|")+")[a-z]*(?=\\s)","i")))) o.due = mkDate(MON.indexOf(m[2].toLowerCase()), +m[1]);
+    if (o.due) o.found.push("date");
+  }
   if (o.time && !o.due){ const n = new Date(), [hh,mi] = o.time.split(":").map(Number); o.due = (hh*60+mi <= n.getHours()*60+n.getMinutes()) ? ymd(addDays(n,1)) : todayStr(); }
   if (o.rep && !o.due) o.due = todayStr();
   o.title = s.trim().replace(/\s+/g," ");
@@ -975,25 +1002,32 @@ function vTasks(){
   // quick add
   const qa = h("input",{placeholder:`Add a task to ${viewLabel(ui.view)}: e.g. "Pay rent tomorrow 3pm !high #home"`, "aria-label":"Quick add task"});
   const chipsRow = h("div",{class:"row", style:"gap:.35rem;min-height:1.4rem;margin-top:.35rem"});
+  const skip = new Set();   // parts tapped to keep as plain text
   const preview = () => {
-    const o = parseQuick(qa.value); const c = [];
+    if (!qa.value.trim()) skip.clear();
+    const o = parseQuick(qa.value, skip), c = [];
+    const chip = (key, text) => c.push(h("button",{type:"button", class:"chip qchip", title:"Tap to keep this as text", "aria-label":`${text}. Tap to keep it as text instead`, onclick:() => { skip.add(key); preview(); qa.focus(); }}, text, " ×"));
     if (qa.value.trim()){
-      if (o.due || o.time) c.push(dueText(o.due, o.time)); if (o.rep) c.push("↻ "+REP[o.rep]);
-      if (o.priority) c.push("⚑ "+({high:"High",med:"Medium",low:"Low"})[o.priority]); o.tags.forEach(g => c.push("#"+g));
-      if (o.list) c.push("▤ "+listById(o.list).name); if (o.newList) c.push("New list: "+o.newList);
+      if (o.found.includes("date") || o.found.includes("time")) chip(o.found.includes("date") ? "date" : "time", dueText(o.due, o.time));
+      if (o.found.includes("date") && o.found.includes("time")) chip("time", "⏰ " + new Date("2000-01-01T"+o.time).toLocaleTimeString([], {hour:"numeric", minute:"2-digit"}));
+      if (o.rep) chip("rep", "↻ "+REP[o.rep]);
+      if (o.priority) chip("prio", "⚑ "+({high:"High",med:"Medium",low:"Low"})[o.priority]);
+      if (o.tags.length) chip("tags", o.tags.map(g => "#"+g).join(" "));
+      if (o.list) chip("list", "▤ "+listById(o.list).name); if (o.newList) chip("list", "New list: "+o.newList);
+      for (const k of skip) c.push(h("button",{type:"button", class:"chip qchip off", title:"Tap to read it as a date/tag again", onclick:() => { skip.delete(k); preview(); qa.focus(); }}, "kept as text: "+({date:"date",time:"time",rep:"repeat",prio:"priority",tags:"tags",list:"list"})[k]));
     }
-    chipsRow.replaceChildren(...c.map(x => h("span",{class:"chip"}, x)), c.length ? "" : h("span",{class:"hint", style:"margin:0"},"Understands dates, times, !high, #tag, ^List and \"every day\"."));
+    chipsRow.replaceChildren(...c, c.length ? "" : h("span",{class:"hint", style:"margin:0"},"Understands dates, times, !high, #tag, ^List and \"every day\". Tap a chip to keep that part as text."));
   };
   qa.oninput = preview; preview();
   const addQuick = async e => {
-    e.preventDefault(); const o = parseQuick(qa.value); if (!o.title) return;
+    e.preventDefault(); const o = parseQuick(qa.value, skip); if (!o.title) return;
     if (o.newList){ const L = {id:uid(), name:o.newList, color:FOLDER_COLORS[d.lists.length % FOLDER_COLORS.length]}; d.lists.push(L); o.list = L.id; }
     if (!o.list && ui.view.startsWith("list:")) o.list = ui.view.slice(5);
     if (!o.due && ui.view === "today") o.due = todayStr();
     if (!o.due && ui.view === "tomorrow") o.due = ymd(addDays(new Date(),1));
     if (ui.view.startsWith("tag:") && !o.tags.includes(ui.view.slice(4))) o.tags.push(ui.view.slice(4));
     d.tasks.push({id:uid(), title:o.title, desc:"", status:"todo", due:o.due, time:o.time, priority:o.priority, tags:o.tags, list:o.list, rep:o.rep, subs:[], created:now(), updated:now()});
-    log("Tasks","created",o.title); await save(); qa.value = ""; preview(); draw(); renderNavCounts(); toast("Added");
+    log("Tasks","created",o.title); await save(); qa.value = ""; skip.clear(); preview(); draw(); renderNavCounts(); toast("Added");
   };
   const search = h("input",{type:"search", placeholder:"Search tasks or #tag", "aria-label":"Search tasks", value:ui.q, oninput:e => { ui.q = e.target.value; draw(); }});
   const navBox = h("div",{class:"row", style:"gap:.35rem;margin-bottom:.75rem"});
@@ -2111,10 +2145,11 @@ setInterval(() => checkUpdates(false), 6 * 3600 * 1000);
 async function downloadBackup(){
   const path = await saveFileDialog({defaultPath:`klepsydra-backup-${todayStr()}.json`, filters:[{name:"Klepsydra backup", extensions:["json"]}]});
   if (!path) return;
+  try { await writeTextFile(path, await api("vault_backup_text")); }
+  catch (err) { toast("Backup failed: " + (errText(err) || "")); return; }
+  // Only count it once the file is really on disk.
   S.d.meta.lastBackup = now(); log("Data","backup","Encrypted backup saved");
-  await save();
-  try { await writeTextFile(path, await api("vault_backup_text")); toast("Encrypted backup saved"); }
-  catch (err) { toast("Backup failed: " + (errText(err) || "")); }
+  await save(); toast("Encrypted backup saved");
   if (S.view === "dashboard" || S.view === "settings") render();
 }
 async function blobDownload(text, filename){
