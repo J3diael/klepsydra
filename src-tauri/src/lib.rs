@@ -172,17 +172,17 @@ fn local_set(state: State<AppState>, key: String, value: Option<String>) -> CmdR
 
 // ---------- quick unlock: fingerprint on phones, Windows Hello on PC ----------
 #[derive(serde::Serialize)]
-struct QuickStatus { kind: &'static str, available: bool, on: bool }
+struct QuickStatus { kind: &'static str, available: bool, on: bool, legacy: bool }
 
 #[tauri::command]
 async fn quick_status(state: State<'_, AppState>) -> CmdResult<QuickStatus> {
-    let on = with(&state, |v| Ok(v.quick_on()))?;
+    let (on, legacy) = with(&state, |v| Ok((v.quick_on(), v.quick_legacy())))?;
     #[cfg(windows)]
-    { let available = tauri::async_runtime::spawn_blocking(hello::available).await.unwrap_or(false); return Ok(QuickStatus { kind: "windows", available, on }); }
+    { let available = tauri::async_runtime::spawn_blocking(hello::available).await.unwrap_or(false); return Ok(QuickStatus { kind: "windows", available, on, legacy }); }
     #[cfg(target_os = "android")]
-    { return Ok(QuickStatus { kind: "android", available: true, on }); }
+    { return Ok(QuickStatus { kind: "android", available: true, on, legacy }); }
     #[allow(unreachable_code)]
-    Ok(QuickStatus { kind: "none", available: false, on })
+    Ok(QuickStatus { kind: "none", available: false, on, legacy })
 }
 
 /// Phones: hands the device key to the app, which locks it in the fingerprint keystore.
@@ -202,39 +202,28 @@ async fn quick_unlock_key(state: State<'_, AppState>, key: String) -> CmdResult<
 
 #[tauri::command]
 async fn quick_disable(state: State<'_, AppState>) -> CmdResult<()> {
-    with(&state, |v| v.quick_disable())
+    with(&state, |v| v.quick_disable())?;
+    #[cfg(windows)]
+    { let _ = tauri::async_runtime::spawn_blocking(hello::delete).await; }
+    Ok(())
 }
 
-#[cfg(windows)]
-fn hwnd_of(window: &tauri::WebviewWindow) -> CmdResult<isize> {
-    window.hwnd().map(|h| h.0 as isize).map_err(|e| e.to_string())
-}
-
-/// PC: asks Windows Hello, then stores the device key so only this Windows account can read it.
+/// PC: makes a Windows Hello key, has it sign a fixed challenge and seals the vault key with what that gives.
 #[cfg(windows)]
 #[tauri::command]
-async fn hello_enable(state: State<'_, AppState>, window: tauri::WebviewWindow) -> CmdResult<()> {
-    let hwnd = hwnd_of(&window)?;
-    let ok = tauri::async_runtime::spawn_blocking(move || hello::verify(hwnd, "Turn on Windows Hello for Klepsydra")).await.map_err(|e| e.to_string())??;
-    if !ok { return Err("quick_cancelled".into()); }
-    with(&state, |v| {
-        let bk = v.quick_enable()?;
-        let blob = hello::protect(bk.as_ref()).map_err(vault::VaultError::Io)?;
-        v.os_blob_set(&blob)
-    })
+async fn hello_enable(state: State<'_, AppState>) -> CmdResult<()> {
+    if !with(&state, |v| Ok(v.is_unlocked()))? { return Err("The vault is locked.".into()); }
+    let sig = tauri::async_runtime::spawn_blocking(hello::create_and_sign).await.map_err(|e| e.to_string())??;
+    let bk = vault::key_from_signature(&sig);
+    with(&state, |v| v.quick_enable_with(&bk))
 }
 
 #[cfg(windows)]
 #[tauri::command]
-async fn hello_unlock(state: State<'_, AppState>, window: tauri::WebviewWindow) -> CmdResult<String> {
-    let hwnd = hwnd_of(&window)?;
-    let ok = tauri::async_runtime::spawn_blocking(move || hello::verify(hwnd, "Unlock Klepsydra")).await.map_err(|e| e.to_string())??;
-    if !ok { return Err("quick_cancelled".into()); }
-    with(&state, |v| {
-        let blob = v.os_blob_get()?.ok_or(vault::VaultError::WrongSecret)?;
-        let bk = zeroize::Zeroizing::new(hello::unprotect(&blob).map_err(|_| vault::VaultError::WrongSecret)?);
-        v.quick_unlock(&bk)
-    }).map_err(|_| "quick_failed".to_string())
+async fn hello_unlock(state: State<'_, AppState>) -> CmdResult<String> {
+    let sig = tauri::async_runtime::spawn_blocking(hello::open_and_sign).await.map_err(|e| e.to_string())??;
+    let bk = vault::key_from_signature(&sig);
+    with(&state, |v| v.quick_unlock(bk.as_ref())).map_err(|_| "quick_failed".to_string())
 }
 
 #[cfg(not(windows))]

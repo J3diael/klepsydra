@@ -194,6 +194,14 @@ fn unwrap(w: &Wrapped, secret: &str, kdf: &Kdf) -> R<Zeroizing<[u8; 32]>> {
     Ok(k)
 }
 
+/// Turns a Windows Hello signature (the same bytes every time for the same key and challenge) into the
+/// 32-byte device key.
+pub fn key_from_signature(sig: &[u8]) -> Zeroizing<[u8; 32]> {
+    let mut k = Zeroizing::new([0u8; 32]);
+    Hkdf::<Sha256>::new(Some(b"klepsydra-hello-v1"), sig).expand(b"klepsydra-quick-key", k.as_mut()).expect("32 bytes");
+    k
+}
+
 pub fn norm_code(s: &str) -> String {
     s.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_uppercase()).collect()
 }
@@ -438,12 +446,20 @@ impl Vault {
     /// Makes a fresh device key that can unlock this vault without the password.
     /// The caller protects it with the phone's fingerprint keystore or Windows.
     pub fn quick_enable(&self) -> R<Zeroizing<[u8; 32]>> {
-        let dek = self.dek.as_ref().ok_or(VaultError::Locked)?;
         let bk = Zeroizing::new(rand_bytes::<32>());
-        let (nonce, ct) = seal(&bk, dek.as_ref());
-        let blob = [nonce, ct].concat();
-        self.conn()?.execute("INSERT OR REPLACE INTO kv (k, v) VALUES ('local:quick', ?1)", params![blob])?;
+        self.quick_enable_with(&bk)?;
         Ok(bk)
+    }
+    /// Seals the data key with a device key the caller rebuilds on demand (Windows Hello signature).
+    /// Also drops the pre-0.10.2 DPAPI copy, if any.
+    pub fn quick_enable_with(&self, bk: &[u8; 32]) -> R<()> {
+        let dek = self.dek.as_ref().ok_or(VaultError::Locked)?;
+        let (nonce, ct) = seal(bk, dek.as_ref());
+        let blob = [nonce, ct].concat();
+        let c = self.conn()?;
+        c.execute("INSERT OR REPLACE INTO kv (k, v) VALUES ('local:quick', ?1)", params![blob])?;
+        c.execute("DELETE FROM kv WHERE k = 'local:quick_os'", [])?;
+        Ok(())
     }
     pub fn quick_on(&self) -> bool { matches!(self.get("local:quick"), Ok(Some(_))) }
     pub fn quick_disable(&self) -> R<()> {
@@ -464,14 +480,8 @@ impl Vault {
         self.dek = Some(dek);
         Ok(json)
     }
-    /// Raw per-device bytes that are already protected by the OS (Windows DPAPI).
-    #[cfg_attr(not(windows), allow(dead_code))]
-    pub fn os_blob_get(&self) -> R<Option<Vec<u8>>> { self.get("local:quick_os") }
-    #[cfg_attr(not(windows), allow(dead_code))]
-    pub fn os_blob_set(&self, blob: &[u8]) -> R<()> {
-        self.conn()?.execute("INSERT OR REPLACE INTO kv (k, v) VALUES ('local:quick_os', ?1)", params![blob])?;
-        Ok(())
-    }
+    /// Windows Hello as set up before 0.10.2 (device key kept with DPAPI). It's replaced on the next password unlock.
+    pub fn quick_legacy(&self) -> bool { matches!(self.get("local:quick_os"), Ok(Some(_))) }
 
     fn clear_local(&self) -> R<()> {
         if self.path.exists() { self.conn()?.execute("DELETE FROM kv WHERE k LIKE 'local:%'", [])?; }
@@ -613,6 +623,17 @@ mod tests {
         v.quick_enable().unwrap();
         v.quick_disable().unwrap();
         assert!(!v.quick_on());
+        // Windows Hello: the same signature always gives the same key; a different one doesn't unlock.
+        let sig = vec![42u8; 256];
+        assert_eq!(*key_from_signature(&sig), *key_from_signature(&sig));
+        assert_ne!(*key_from_signature(&sig), *key_from_signature(&[43u8; 256]));
+        v.conn().unwrap().execute("INSERT INTO kv (k, v) VALUES ('local:quick_os', x'00')", []).unwrap();
+        assert!(v.quick_legacy());
+        v.quick_enable_with(&key_from_signature(&sig)).unwrap();
+        assert!(!v.quick_legacy(), "old DPAPI copy removed");
+        v.lock();
+        assert!(v.quick_unlock(key_from_signature(&[43u8; 256]).as_ref()).is_err());
+        assert_eq!(v.quick_unlock(key_from_signature(&sig).as_ref()).unwrap(), r#"{"a":1}"#);
         let _ = std::fs::remove_file(p);
     }
 

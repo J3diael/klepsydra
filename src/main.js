@@ -222,7 +222,7 @@ $("f-unlock").addEventListener("submit", async e => {
     S.d = migrate(JSON.parse(await api("vault_unlock", {password:$("u-pw").value})));
     S.key = true;
     $("u-pw").value = ""; $("u-err").textContent = "";
-    enterApp(); offerQuick();
+    enterApp(); migrateHello().then(moved => { if (!moved) offerQuick(); });
   } catch (err) { $("u-err").textContent = errText(err) || "That's not the right master password."; }
   finally { $("u-btn").disabled = false; $("u-btn").textContent = "Unlock"; }
 });
@@ -307,6 +307,22 @@ function quickErr(err){
     h("div",{class:"row", style:"justify-content:flex-end"}, h("button",{class:"btn primary", type:"button", onclick:close},"OK"))));
 }
 // Right after a password unlock, offer fingerprint once (until they say not now).
+// Windows Hello set up before 0.10.2 kept the device key with DPAPI. After a password unlock, swap it for a
+// Windows Hello key (one Hello prompt). If that doesn't work, it's turned off and can be turned on again.
+async function migrateHello(){
+  await quickRefresh();
+  if (QK.kind !== "windows" || !QK.legacy) return false;
+  try {
+    if (!QK.available) throw new Error("unavailable");
+    toast("Confirm with Windows Hello once to upgrade quick unlock.");
+    await api("hello_enable"); QK.on = true; QK.legacy = false;
+    log("Security","upgraded","Windows Hello unlock"); await save(); toast("Windows Hello unlock upgraded.");
+  } catch (err) {
+    await quickOff(); QK.legacy = false;
+    toast(isCancel(err) ? "Windows Hello unlock is off for now. Turn it on again in Settings → Security." : "Windows Hello unlock was turned off during an upgrade. Turn it on again in Settings → Security.");
+  }
+  return true;
+}
 function offerQuick(){
   quickRefresh().then(q => {
     if (!S.key || q.kind === "none" || !q.available || q.on || prefs.quickNo || $("dlg").open) return;
