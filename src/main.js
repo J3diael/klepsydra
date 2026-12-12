@@ -104,7 +104,11 @@ const isJediaelBackup = r => r && r.app === "Jediael" && r.format === 1 && r.pw 
 
 /* ================= backend (Rust engine: Argon2id + AES-256-GCM + SQLite) ================= */
 const api = (cmd, args) => invoke(cmd, args || {});
-const errText = e => { const s = String(e?.message ?? e); return s === "wrong_secret" ? null : s; };
+const ERR_TEXT = {
+  header_tampered: "This vault's lock settings were changed by something other than Klepsydra, so it won't open. Nothing was erased; your latest backup file can bring the vault back.",
+  sync_old_header: "Your other device has an older Klepsydra. Update it to the newest version first, then join again.",
+};
+const errText = e => { const s = String(e?.message ?? e); return s === "wrong_secret" ? null : (ERR_TEXT[s] || s); };
 
 /* ================= state ================= */
 const S = { key:false, d:null, view:"dashboard", ui:{} };

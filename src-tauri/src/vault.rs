@@ -17,6 +17,9 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use hkdf::Hkdf;
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
@@ -36,6 +39,11 @@ impl Kdf {
     pub fn default_params() -> Self {
         Kdf { alg: "argon2id".into(), m_kib: 64 * 1024, t: 3, p: 1 }
     }
+    /// Refuses settings no Klepsydra ever writes: too weak to protect anything, or so heavy that opening a
+    /// planted file would freeze the device. Memory 8 MiB–1 GiB, 1–10 passes, 1–4 lanes.
+    pub fn in_range(&self) -> bool {
+        self.alg == "argon2id" && (8 * 1024..=1024 * 1024).contains(&self.m_kib) && (1..=10).contains(&self.t) && (1..=4).contains(&self.p)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -52,6 +60,40 @@ pub struct Header {
     pub kdf: Kdf,
     pub pw: Wrapped,
     pub rc: Wrapped,
+    /// Goes up by one on every password or recovery-code change, so sync never takes an older header.
+    #[serde(default)]
+    pub ver: u64,
+    /// HMAC-SHA256 over `canonical()`, keyed from the data key. Only someone holding the data key can make
+    /// one, so a sync server can't swap in other KDF settings, wrapped keys or an older header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac: Option<String>,
+}
+
+type HmacSha256 = Hmac<Sha256>;
+
+impl Header {
+    /// Every field except the MAC, in a fixed text form that won't change if fields are added later.
+    fn canonical(&self) -> String {
+        let w = |x: &Wrapped| format!("{}.{}.{}", x.salt, x.nonce, x.key);
+        format!("klepsydra-header-v1|{}|{}|{}|{}|{}|{}|{}|{}|{}", self.app, self.format, self.ver,
+            self.kdf.alg, self.kdf.m_kib, self.kdf.t, self.kdf.p, w(&self.pw), w(&self.rc))
+    }
+    fn mac_with(&self, dek: &[u8; 32]) -> HmacSha256 {
+        let mut key = Zeroizing::new([0u8; 32]);
+        Hkdf::<Sha256>::new(None, dek).expand(b"klepsydra-header-mac", key.as_mut()).expect("32 bytes");
+        let mut m = <HmacSha256 as Mac>::new_from_slice(key.as_ref()).expect("any key length");
+        m.update(self.canonical().as_bytes());
+        m
+    }
+    pub fn sign(&mut self, dek: &[u8; 32]) {
+        self.mac = Some(B64.encode(self.mac_with(dek).finalize().into_bytes()));
+    }
+    /// None: no MAC (made by Klepsydra before 0.10.1). Some(true/false): MAC present and (in)valid.
+    pub fn check(&self, dek: &[u8; 32]) -> Option<bool> {
+        let tag = B64.decode(self.mac.as_ref()?).ok();
+        Some(tag.map(|t| self.mac_with(dek).verify_slice(&t).is_ok()).unwrap_or(false))
+    }
+    fn same_keys(&self, o: &Header) -> bool { self.canonical() == o.canonical() }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -72,6 +114,8 @@ pub enum VaultError {
     WeakPassword,
     BadBackup,
     OtherVault,
+    HeaderTampered,
+    OldHeader,
     Io(String),
 }
 
@@ -85,6 +129,8 @@ impl std::fmt::Display for VaultError {
             VaultError::WeakPassword => "Use at least 12 characters.".to_string(),
             VaultError::BadBackup => "That file isn't a Klepsydra backup.".to_string(),
             VaultError::OtherVault => "sync_other_vault".to_string(),
+            VaultError::HeaderTampered => "header_tampered".to_string(),
+            VaultError::OldHeader => "sync_old_header".to_string(),
             VaultError::Io(e) => format!("Couldn't read or write the vault file: {e}"),
         };
         f.write_str(&s)
@@ -110,7 +156,7 @@ fn rand_bytes<const N: usize>() -> [u8; N] {
 }
 
 fn derive(secret: &str, salt: &[u8], kdf: &Kdf) -> R<Zeroizing<[u8; 32]>> {
-    if kdf.alg != "argon2id" { return Err(VaultError::BadBackup); }
+    if !kdf.in_range() { return Err(VaultError::BadBackup); }
     let params = Params::new(kdf.m_kib, kdf.t, kdf.p, Some(32)).map_err(|_| VaultError::BadBackup)?;
     let a = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let mut out = Zeroizing::new([0u8; 32]);
@@ -221,10 +267,12 @@ impl Vault {
         if password.chars().count() < 12 { return Err(VaultError::WeakPassword); }
         let dek = Zeroizing::new(rand_bytes::<32>());
         let code = new_recovery_code();
-        let header = Header {
+        let mut header = Header {
             app: APP.into(), format: FORMAT, kdf: self.kdf.clone(),
             pw: wrap(&dek, password, &self.kdf)?, rc: wrap(&dek, &norm_code(&code), &self.kdf)?,
+            ver: 1, mac: None,
         };
+        header.sign(&dek);
         self.dek = Some(dek);
         let data = self.encrypt_data(json)?;
         self.write(Some(&header), Some(&data))?;
@@ -235,8 +283,25 @@ impl Vault {
         let h = self.header()?;
         let dek = unwrap(&h.pw, password, &h.kdf)?;
         let json = self.decrypt_data(&dek)?;
+        self.seal_header(h, &dek)?;
         self.dek = Some(dek);
         Ok(json)
+    }
+
+    /// After a successful unlock: a header without a MAC (older Klepsydra or an older backup) gets one;
+    /// a header whose MAC doesn't match was changed by someone without the key, so it's refused.
+    fn seal_header(&self, mut h: Header, dek: &[u8; 32]) -> R<()> {
+        match h.check(dek) {
+            Some(true) => Ok(()),
+            Some(false) => Err(VaultError::HeaderTampered),
+            None => { h.sign(dek); self.write(Some(&h), None) }
+        }
+    }
+    /// Writes a changed header: one version newer, freshly signed.
+    fn write_new_header(&self, mut h: Header, dek: &[u8; 32]) -> R<()> {
+        h.ver += 1;
+        h.sign(dek);
+        self.write(Some(&h), None)
     }
 
     /// Unlock with the recovery code and set a new master password.
@@ -245,8 +310,9 @@ impl Vault {
         let mut h = self.header()?;
         let dek = unwrap(&h.rc, &norm_code(code), &h.kdf)?;
         let json = self.decrypt_data(&dek)?;
+        if h.check(&dek) == Some(false) { return Err(VaultError::HeaderTampered); }
         h.pw = wrap(&dek, new_password, &h.kdf)?;
-        self.write(Some(&h), None)?;
+        self.write_new_header(h, &dek)?;
         self.dek = Some(dek);
         Ok(json)
     }
@@ -263,7 +329,7 @@ impl Vault {
         let mut h = self.header()?;
         let dek = unwrap(&h.pw, old, &h.kdf)?;
         h.pw = wrap(&dek, new, &h.kdf)?;
-        self.write(Some(&h), None)
+        self.write_new_header(h, &dek)
     }
 
     pub fn new_recovery(&mut self, password: &str) -> R<String> {
@@ -271,7 +337,7 @@ impl Vault {
         let dek = unwrap(&h.pw, password, &h.kdf)?;
         let code = new_recovery_code();
         h.rc = wrap(&dek, &norm_code(&code), &h.kdf)?;
-        self.write(Some(&h), None)?;
+        self.write_new_header(h, &dek)?;
         Ok(code)
     }
 
@@ -297,7 +363,7 @@ impl Vault {
     /// Replaces this vault with backup JSON text. Locks afterwards.
     pub fn restore_json(&mut self, raw: &[u8]) -> R<()> {
         let b: Backup = serde_json::from_slice(raw).map_err(|_| VaultError::BadBackup)?;
-        if b.app != APP || b.format != FORMAT || b.header.app != APP { return Err(VaultError::BadBackup); }
+        if b.app != APP || b.format != FORMAT || b.header.app != APP || !b.header.kdf.in_range() { return Err(VaultError::BadBackup); }
         let data = B64.decode(&b.data).map_err(|_| VaultError::BadBackup)?;
         if data.len() < 13 { return Err(VaultError::BadBackup); }
         self.lock();
@@ -321,9 +387,13 @@ impl Vault {
         let blob = B64.decode(&b.data).map_err(|_| VaultError::BadBackup)?;
         if blob.len() < 13 { return Err(VaultError::BadBackup); }
         let plain = open(dek, &blob[..12], &blob[12..]).map_err(|_| VaultError::OtherVault)?;
-        // The data opened with our key, so it came from one of your devices: take its header too.
-        if serde_json::to_string(&self.header()?)? != serde_json::to_string(&b.header)? {
-            self.write(Some(&b.header), None)?;
+        // Another device may have changed the master password or recovery code. Take its header only if
+        // it's signed with our key and newer than ours. An unsigned, tampered or older header is ignored
+        // (the data itself is still fine: it opened with our key).
+        let mine = self.header()?;
+        let theirs = &b.header;
+        if !theirs.same_keys(&mine) && theirs.check(dek) == Some(true) && theirs.ver > mine.ver && theirs.kdf.in_range() {
+            self.write(Some(theirs), None)?;
         }
         String::from_utf8(plain.to_vec()).map_err(|_| VaultError::BadBackup)
     }
@@ -332,8 +402,14 @@ impl Vault {
     /// so a wrong password never replaces what's on this device.
     pub fn join_json(&mut self, raw: &[u8], password: &str) -> R<String> {
         let b: Backup = serde_json::from_slice(raw).map_err(|_| VaultError::BadBackup)?;
-        if b.app != APP || b.header.app != APP { return Err(VaultError::BadBackup); }
-        unwrap(&b.header.pw, password, &b.header.kdf)?;
+        if b.app != APP || b.header.app != APP || !b.header.kdf.in_range() { return Err(VaultError::BadBackup); }
+        let dek = unwrap(&b.header.pw, password, &b.header.kdf)?;
+        // Joining over sync needs a signed header (a manual restore can still take an older, unsigned one).
+        match b.header.check(&dek) {
+            Some(true) => {}
+            Some(false) => return Err(VaultError::HeaderTampered),
+            None => return Err(VaultError::OldHeader),
+        }
         self.restore_json(raw)?;
         self.unlock(password)
     }
@@ -423,7 +499,7 @@ impl Vault {
 mod tests {
     use super::*;
 
-    fn fast() -> Kdf { Kdf { alg: "argon2id".into(), m_kib: 1024, t: 1, p: 1 } }
+    fn fast() -> Kdf { Kdf { alg: "argon2id".into(), m_kib: 8 * 1024, t: 1, p: 1 } }
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("klep-test-{}-{}", name, std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -537,6 +613,90 @@ mod tests {
         v.quick_enable().unwrap();
         v.quick_disable().unwrap();
         assert!(!v.quick_on());
+        let _ = std::fs::remove_file(p);
+    }
+
+    fn edit_env(env: &str, f: impl FnOnce(&mut serde_json::Value)) -> String {
+        let mut v: serde_json::Value = serde_json::from_str(env).unwrap();
+        f(&mut v);
+        v.to_string()
+    }
+
+    #[test]
+    fn header_mac_version_and_clamps() {
+        let p = tmp("mac");
+        let mut v = Vault::with_kdf(p.clone(), fast());
+        v.create("correct horse battery", r#"{"a":1}"#).unwrap();
+        let h = v.header().unwrap();
+        assert_eq!(h.ver, 1);
+        assert!(h.mac.is_some());
+        // password change: version goes up, still signed
+        v.change_password("correct horse battery", "second long password").unwrap();
+        assert_eq!(v.header().unwrap().ver, 2);
+        v.lock();
+        assert!(v.unlock("second long password").is_ok());
+
+        // A header from before 0.10.1 (no MAC, no version) gets signed on the next unlock.
+        let mut old = v.header().unwrap();
+        old.mac = None; old.ver = 0;
+        v.write(Some(&old), None).unwrap();
+        v.lock();
+        v.unlock("second long password").unwrap();
+        let h = v.header().unwrap();
+        assert!(h.mac.is_some() && h.ver == 0);
+
+        // Someone without the key edits the header (swaps the recovery wrap): refused at unlock.
+        let mut bad = v.header().unwrap();
+        bad.rc = bad.pw.clone();
+        v.write(Some(&bad), None).unwrap();
+        v.lock();
+        assert!(matches!(v.unlock("second long password"), Err(VaultError::HeaderTampered)));
+        v.write(Some(&h), None).unwrap();
+        v.unlock("second long password").unwrap();
+
+        // ----- sync -----
+        let mut b = Vault::with_kdf(tmp("mac-b"), fast());
+        let env = v.sync_envelope(r#"{"a":2}"#).unwrap();
+        b.join_json(env.as_bytes(), "second long password").unwrap();
+        b.change_password("second long password", "third long password!").unwrap(); // ver 1
+        let env_v1 = b.sync_envelope(r#"{"a":3}"#).unwrap();
+        b.change_password("third long password!", "fourth long password").unwrap(); // ver 2
+        let env_v2 = b.sync_envelope(r#"{"a":4}"#).unwrap();
+        assert_eq!(v.sync_open(env_v2.as_bytes()).unwrap(), r#"{"a":4}"#);
+        assert_eq!(v.header().unwrap().ver, 2);
+        // An older (replayed) envelope doesn't roll the password back; its data still opens.
+        assert_eq!(v.sync_open(env_v1.as_bytes()).unwrap(), r#"{"a":3}"#);
+        v.lock();
+        assert!(v.unlock("third long password!").is_err());
+        v.unlock("fourth long password").unwrap();
+        // A newer-numbered but tampered or unsigned header from the server is ignored.
+        let forged = edit_env(&env_v2, |e| { e["header"]["ver"] = 99.into(); e["header"]["rc"] = e["header"]["pw"].clone(); });
+        v.sync_open(forged.as_bytes()).unwrap();
+        assert_eq!(v.header().unwrap().ver, 2);
+        let unsigned = edit_env(&env_v2, |e| { e["header"]["ver"] = 99.into(); e["header"].as_object_mut().unwrap().remove("mac"); });
+        v.sync_open(unsigned.as_bytes()).unwrap();
+        assert_eq!(v.header().unwrap().ver, 2);
+
+        // Joining over sync needs a signed header; a manual restore still takes an unsigned (older) one.
+        let mut c = Vault::with_kdf(tmp("mac-c"), fast());
+        let plain = edit_env(&env_v2, |e| { e["header"].as_object_mut().unwrap().remove("mac"); e["header"].as_object_mut().unwrap().remove("ver"); });
+        assert!(matches!(c.join_json(plain.as_bytes(), "fourth long password"), Err(VaultError::OldHeader)));
+        assert!(matches!(c.join_json(forged.as_bytes(), "fourth long password"), Err(VaultError::HeaderTampered)));
+        c.restore_json(plain.as_bytes()).unwrap();
+        assert_eq!(c.unlock("fourth long password").unwrap(), r#"{"a":4}"#);
+        assert!(c.header().unwrap().mac.is_some());
+
+        // ----- KDF limits -----
+        let ok = |m: u32, t: u32, pp: u32| Kdf { alg: "argon2id".into(), m_kib: m, t, p: pp }.in_range();
+        assert!(ok(8 * 1024, 1, 1) && ok(1024 * 1024, 10, 4) && ok(64 * 1024, 3, 1));
+        assert!(!ok(8 * 1024 - 1, 3, 1) && !ok(1024 * 1024 + 1, 3, 1) && !ok(65536, 0, 1) && !ok(65536, 11, 1) && !ok(65536, 3, 0) && !ok(65536, 3, 5));
+        assert!(!Kdf { alg: "scrypt".into(), m_kib: 65536, t: 3, p: 1 }.in_range());
+        let bk = v.backup_json().unwrap();
+        for (k, val) in [("m_kib", 1024u64), ("m_kib", 4 * 1024 * 1024), ("t", 50), ("p", 64)] {
+            let evil = edit_env(&bk, |e| { e["header"]["kdf"][k] = val.into(); });
+            assert!(matches!(c.restore_json(evil.as_bytes()), Err(VaultError::BadBackup)), "{k}={val} must be refused");
+            assert!(matches!(c.join_json(evil.as_bytes(), "fourth long password"), Err(VaultError::BadBackup)));
+        }
         let _ = std::fs::remove_file(p);
     }
 
