@@ -196,6 +196,7 @@ fn unwrap(w: &Wrapped, secret: &str, kdf: &Kdf) -> R<Zeroizing<[u8; 32]>> {
 
 /// Turns a Windows Hello signature (the same bytes every time for the same key and challenge) into the
 /// 32-byte device key.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn key_from_signature(sig: &[u8]) -> Zeroizing<[u8; 32]> {
     let mut k = Zeroizing::new([0u8; 32]);
     Hkdf::<Sha256>::new(Some(b"klepsydra-hello-v1"), sig).expand(b"klepsydra-quick-key", k.as_mut()).expect("32 bytes");
