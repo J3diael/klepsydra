@@ -20,7 +20,7 @@ use tauri::Emitter;
 use tauri::{Manager, State};
 use vault::Vault;
 
-struct AppState(Mutex<Vault>);
+struct AppState(std::sync::Arc<Mutex<Vault>>);
 
 type CmdResult<T> = Result<T, String>;
 
@@ -29,27 +29,37 @@ fn with<T>(state: &State<AppState>, f: impl FnOnce(&mut Vault) -> vault::R<T>) -
     f(&mut v).map_err(|e| e.to_string())
 }
 
+/// For the slow steps (Argon2 runs for about a second with 64 MiB): run on a blocking thread so
+/// neither the async runtime nor the window waits on it.
+async fn with_slow<T: Send + 'static>(state: &State<'_, AppState>, f: impl FnOnce(&mut Vault) -> vault::R<T> + Send + 'static) -> CmdResult<T> {
+    let vault = state.0.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut v = vault.lock().map_err(|_| "Vault is busy, try again.".to_string())?;
+        f(&mut v).map_err(|e| e.to_string())
+    }).await.map_err(|e| e.to_string())?
+}
+
 #[derive(serde::Serialize)]
 struct Status { exists: bool, unlocked: bool, path: String }
 
 #[tauri::command]
-fn vault_status(state: State<AppState>) -> CmdResult<Status> {
+async fn vault_status(state: State<'_, AppState>) -> CmdResult<Status> {
     with(&state, |v| Ok(Status { exists: v.exists(), unlocked: v.is_unlocked(), path: v.path().display().to_string() }))
 }
 
 #[tauri::command]
 async fn vault_create(state: State<'_, AppState>, password: String, data: String) -> CmdResult<String> {
-    with(&state, |v| v.create(&password, &data))
+    with_slow(&state, move |v| v.create(&password, &data)).await
 }
 
 #[tauri::command]
 async fn vault_unlock(state: State<'_, AppState>, password: String) -> CmdResult<String> {
-    with(&state, |v| v.unlock(&password))
+    with_slow(&state, move |v| v.unlock(&password)).await
 }
 
 #[tauri::command]
 async fn vault_recover(state: State<'_, AppState>, code: String, new_password: String) -> CmdResult<String> {
-    with(&state, |v| v.recover(&code, &new_password))
+    with_slow(&state, move |v| v.recover(&code, &new_password)).await
 }
 
 #[tauri::command]
@@ -58,18 +68,18 @@ async fn vault_save(state: State<'_, AppState>, data: String) -> CmdResult<()> {
 }
 
 #[tauri::command]
-fn vault_lock(state: State<AppState>) -> CmdResult<()> {
+async fn vault_lock(state: State<'_, AppState>) -> CmdResult<()> {
     with(&state, |v| { v.lock(); Ok(()) })
 }
 
 #[tauri::command]
 async fn vault_change_password(state: State<'_, AppState>, old: String, new: String) -> CmdResult<()> {
-    with(&state, |v| v.change_password(&old, &new))
+    with_slow(&state, move |v| v.change_password(&old, &new)).await
 }
 
 #[tauri::command]
 async fn vault_new_recovery_code(state: State<'_, AppState>, password: String) -> CmdResult<String> {
-    with(&state, |v| v.new_recovery(&password))
+    with_slow(&state, move |v| v.new_recovery(&password)).await
 }
 
 #[tauri::command]
@@ -79,7 +89,7 @@ async fn vault_export_backup(state: State<'_, AppState>, path: String) -> CmdRes
 
 #[tauri::command]
 async fn vault_restore_backup(state: State<'_, AppState>, path: String) -> CmdResult<()> {
-    with(&state, |v| v.restore_backup(&PathBuf::from(path)))
+    with_slow(&state, move |v| v.restore_backup(&PathBuf::from(path))).await
 }
 
 /// Backup as text, so the app can save it anywhere (Android hands back content:// links, not paths).
@@ -90,11 +100,11 @@ async fn vault_backup_text(state: State<'_, AppState>) -> CmdResult<String> {
 
 #[tauri::command]
 async fn vault_restore_text(state: State<'_, AppState>, contents: String) -> CmdResult<()> {
-    with(&state, |v| v.restore_json(contents.as_bytes()))
+    with_slow(&state, move |v| v.restore_json(contents.as_bytes())).await
 }
 
 #[tauri::command]
-fn vault_reset(state: State<AppState>) -> CmdResult<()> {
+async fn vault_reset(state: State<'_, AppState>) -> CmdResult<()> {
     with(&state, |v| v.reset())
 }
 
@@ -172,16 +182,16 @@ async fn sync_join(state: State<'_, AppState>, server: String, id: String, token
     let url = sync_url(&server, &id)?;
     let got = tauri::async_runtime::spawn_blocking(move || http_get(url, token, None)).await.map_err(|e| e.to_string())??;
     let Got::Body(_, body) = got else { return Err("sync_not_found".into()) };
-    with(&state, |v| v.join_json(body.as_bytes(), &password))
+    with_slow(&state, move |v| v.join_json(body.as_bytes(), &password)).await
 }
 
 #[tauri::command]
-fn local_get(state: State<AppState>, key: String) -> CmdResult<Option<String>> {
+async fn local_get(state: State<'_, AppState>, key: String) -> CmdResult<Option<String>> {
     with(&state, |v| v.local_get(&key))
 }
 
 #[tauri::command]
-fn local_set(state: State<AppState>, key: String, value: Option<String>) -> CmdResult<()> {
+async fn local_set(state: State<'_, AppState>, key: String, value: Option<String>) -> CmdResult<()> {
     with(&state, |v| v.local_set(&key, value.as_deref()))
 }
 
@@ -463,7 +473,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
-            app.manage(AppState(Mutex::new(Vault::new(dir.join("klepsydra.db")))));
+            app.manage(AppState(std::sync::Arc::new(Mutex::new(Vault::new(dir.join("klepsydra.db"))))));
 
             #[cfg(desktop)]
             tray(app)?;
