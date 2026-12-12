@@ -172,12 +172,20 @@ function log(mod, act, name){
 let clipT;
 async function copy(text, what){
   if (!text) return toast("Nothing to copy");
-  try { await navigator.clipboard.writeText(text); }
-  catch { const ta = h("textarea",{style:"position:fixed;opacity:0"}); ta.value = text; document.body.append(ta); ta.select(); try{document.execCommand("copy");}catch{} ta.remove(); }
+  // On Windows, copy through Klepsydra itself so it stays out of clipboard history (Win+V) and cloud clipboard.
+  let viaApp = false;
+  if (!IS_ANDROID){ try { await api("secret_copy", {text}); viaApp = true; } catch {} }
+  if (!viaApp){
+    try { await navigator.clipboard.writeText(text); }
+    catch { const ta = h("textarea",{style:"position:fixed;opacity:0"}); ta.value = text; document.body.append(ta); ta.select(); try{document.execCommand("copy");}catch{} ta.remove(); }
+  }
   const secs = S.d?.settings.clipSecs ?? 30;
   toast(secs ? `${what} copied. Clipboard clears in ${secs} seconds.` : `${what} copied.`);
   clearTimeout(clipT);
-  if (secs) clipT = setTimeout(async () => { try { if ((await navigator.clipboard.readText()) === text) await navigator.clipboard.writeText(""); } catch { try { await navigator.clipboard.writeText(""); } catch {} } }, secs*1000);
+  if (secs) clipT = setTimeout(async () => {
+    if (viaApp){ try { await api("secret_clear", {text}); return; } catch {} }
+    try { if ((await navigator.clipboard.readText()) === text) await navigator.clipboard.writeText(""); } catch { try { await navigator.clipboard.writeText(""); } catch {} }
+  }, secs*1000);
 }
 
 /* ================= auto-lock ================= */
@@ -774,14 +782,45 @@ function vDashboard(){
       worldClocks())
   );
 }
+const clockList = () => Array.isArray(S.d.settings.clocks) ? S.d.settings.clocks : CLOCKS;
 function worldClocks(){
+  const list = clockList(); if (!list.length) return null;
   const clocks = h("div",{class:"grid", style:"grid-template-columns:repeat(2,1fr);gap:.5rem"});
-  const tick = () => clocks.replaceChildren(...CLOCKS.map(([n,z]) => h("div",null,
+  const tick = () => clocks.replaceChildren(...list.map(([n,z]) => { try { return h("div",null,
     h("div",{class:"small muted"},n),
     h("div",{style:"font-weight:650;font-size:1.05rem"}, new Date().toLocaleTimeString(undefined,{timeZone:z,hour:"numeric",minute:"2-digit"})),
-    h("div",{class:"small muted"}, new Date().toLocaleDateString(undefined,{timeZone:z,weekday:"short",month:"short",day:"numeric"})))));
+    h("div",{class:"small muted"}, new Date().toLocaleDateString(undefined,{timeZone:z,weekday:"short",month:"short",day:"numeric"}))); } catch { return null; } }));
   tick(); S.ui.clockT = setInterval(tick, 20000);
-  return h("section",{class:"card"}, h("h2",null,"World clocks"), clocks);
+  return h("section",{class:"card"}, h("div",{class:"row"}, h("h2",{class:"grow", style:"margin:0"},"World clocks"),
+    h("button",{class:"btn sm ghost", type:"button", onclick:editClocks},"Edit")), h("div",{style:"margin-top:.6rem"}, clocks));
+}
+// Pick the cities shown on Today (any number, or none to hide the card).
+function editClocks(){
+  let list = clockList().map(c => [...c]);
+  const zones = (Intl.supportedValuesOf ? Intl.supportedValuesOf("timeZone") : CLOCKS.map(c => c[1]));
+  openDialog(close => {
+    const box = h("div");
+    const name = h("input",{placeholder:"e.g. Dubai", "aria-label":"City name"});
+    const zone = h("input",{list:"tz-list", placeholder:"Type to search, e.g. Asia/Dubai", "aria-label":"Time zone"});
+    const dl = h("datalist",{id:"tz-list"}, zones.map(z => h("option",{value:z})));
+    const err = h("div",{class:"err", role:"alert"});
+    zone.oninput = () => { if (!name.value.trim() || name.dataset.auto){ name.value = zone.value.split("/").pop().replace(/_/g," "); name.dataset.auto = "1"; } };
+    name.oninput = () => { delete name.dataset.auto; };
+    const draw = () => box.replaceChildren(list.length ? h("ul",{class:"list"}, list.map((c,i) => h("li",{class:"li"}, h("div",{class:"grow"}, h("div",{class:"name"}, c[0]), h("div",{class:"meta"}, c[1])),
+      h("button",{class:"btn sm ghost", type:"button", "aria-label":"Remove "+c[0], onclick:() => { list.splice(i,1); draw(); }},"Remove")))) : h("p",{class:"muted"},"No clocks. The card is hidden on Today."));
+    draw();
+    return h("form",{onsubmit: async e => { e.preventDefault(); S.d.settings.clocks = list; await save(); close(); render(); toast(list.length ? "Clocks saved" : "World clocks hidden"); }},
+      h("h2",null,"World clocks"), box,
+      h("div",{class:"grid", style:"grid-template-columns:1fr 1fr;gap:.5rem;margin-top:.75rem"}, field("Time zone", zone), field("Name", name)), dl, err,
+      h("div",{class:"row", style:"margin-top:.5rem"}, h("button",{class:"btn sm", type:"button", onclick:() => {
+        const z = zone.value.trim(); err.textContent = "";
+        if (!zones.includes(z)) return err.textContent = "Pick a time zone from the list.";
+        if (list.length >= 8) return err.textContent = "Up to 8 clocks.";
+        list.push([name.value.trim() || z.split("/").pop().replace(/_/g," "), z]); zone.value = ""; name.value = ""; draw(); }},"+ Add clock"),
+        list.length ? h("button",{class:"btn sm ghost", type:"button", onclick:() => { list = []; draw(); }},"Remove all") : null),
+      h("div",{class:"row", style:"margin-top:1rem"}, h("button",{class:"btn ghost", type:"button", onclick:() => { list = CLOCKS.map(c => [...c]); draw(); }},"Reset"), h("span",{class:"spacer"}),
+        h("button",{class:"btn", type:"button", onclick:close},"Cancel"), h("button",{class:"btn primary", type:"submit"},"Save")));
+  });
 }
 // Vault page: how well the passwords and the vault itself are protected.
 function vaultHealth(){
@@ -2427,7 +2466,9 @@ function vSettings(){
       sec("Appearance",
         seg("Theme", prefs.theme, [["system","Auto"],["light","Light"],["dark","Dark"]], v => { prefs.theme = v; savePrefs(); }),
         h("label",null,"Accent color"), h("div",{class:"row"}, Object.entries(ACCENTS).map(([k,[c]]) => h("button",{class:"swatch", type:"button", style:`background:${c}`, "aria-label":k, "aria-pressed":String(prefs.accent===k), onclick:() => { prefs.accent = k; savePrefs(); render(); }}))),
-        seg("Text size", prefs.font, [["small","Small"],["normal","Normal"],["large","Large"]], v => { prefs.font = v; savePrefs(); })),
+        seg("Text size", prefs.font, [["small","Small"],["normal","Normal"],["large","Large"]], v => { prefs.font = v; savePrefs(); }),
+        h("div",{class:"row", style:"margin-top:.75rem"}, h("span",{class:"grow"}, "World clocks on Today: ", h("span",{class:"muted"}, clockList().length ? clockList().map(c => c[0]).join(", ") : "hidden")),
+          h("button",{class:"btn sm", type:"button", onclick:editClocks},"Edit"))),
       sec("Security",
         h("div",{class:"row"}, h("span",{class:"grow"},"Lock after no activity"), lockSel),
         h("div",{class:"row", style:"margin-top:.6rem"}, h("span",{class:"grow"},"Clear copied passwords after"), clipSel),

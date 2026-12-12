@@ -1,4 +1,5 @@
 # One line per version, shown in the app's "Update available" banner.
+0.12.3: On PC, copied passwords and codes stay out of Windows clipboard history (Win+V) and cloud clipboard. World clocks: pick your own cities, or hide the card.
 0.12.2: Sync setup by QR code: show it on one device and scan it with your phone. Settings → About now lists exactly what ever leaves your device, and automatic update checks can be turned off.
 0.12.1: Deleting something now shows an Undo button instead of asking first. Rows work with the keyboard and screen readers, calendar text is bigger on phones, and links in notes open in your browser after you confirm.
 0.12.0: New Today page with tick-off tasks, habits, focus and renewals, plus bottom tabs on your phone (Today, Tasks, Habits, Vault, More). Vault health now lives on the Vault page.

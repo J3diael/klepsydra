@@ -4,6 +4,8 @@ mod updates;
 mod mcp;
 #[cfg(windows)]
 mod hello;
+#[cfg(windows)]
+mod clip;
 #[cfg(desktop)]
 mod reminders;
 
@@ -276,6 +278,24 @@ async fn mcp_extension() -> CmdResult<String> { Err("Only on PC.".into()) }
 #[tauri::command]
 async fn mcp_setup() -> CmdResult<Vec<String>> { Err("Only on PC.".into()) }
 
+// ---------- clipboard for secrets ----------
+/// Windows: copies a password or code so it stays out of clipboard history and cloud clipboard.
+#[tauri::command]
+async fn secret_copy(text: String) -> CmdResult<()> {
+    #[cfg(windows)]
+    { return tauri::async_runtime::spawn_blocking(move || clip::copy_secret(&text)).await.map_err(|e| e.to_string())?; }
+    #[allow(unreachable_code)]
+    { let _ = text; Err("unsupported".into()) }
+}
+/// Windows: empties the clipboard only if it still holds `text`.
+#[tauri::command]
+async fn secret_clear(text: String) -> CmdResult<bool> {
+    #[cfg(windows)]
+    { return tauri::async_runtime::spawn_blocking(move || clip::clear_if(&text)).await.map_err(|e| e.to_string())?; }
+    #[allow(unreachable_code)]
+    { let _ = text; Err("unsupported".into()) }
+}
+
 // ---------- reminders ----------
 #[cfg(desktop)]
 struct Reminders(std::sync::Arc<reminders::Scheduler>);
@@ -456,7 +476,7 @@ pub fn run() {
             vault_status, vault_create, vault_unlock, vault_recover, vault_save, vault_lock,
             vault_change_password, vault_new_recovery_code, vault_export_backup, vault_restore_backup,
             vault_backup_text, vault_restore_text, vault_reset, breach_range,
-            reminders_set, reminders_test, set_close_to_tray,
+            reminders_set, reminders_test, set_close_to_tray, secret_copy, secret_clear,
             sync_pull, sync_push, sync_join, local_get, local_set, update_check, update_install,
             quick_status, quick_enable_key, quick_unlock_key, quick_disable, hello_enable, hello_unlock,
             mcp_set, mcp_reply, mcp_setup, mcp_extension
