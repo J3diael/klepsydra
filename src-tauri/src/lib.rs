@@ -3,6 +3,8 @@ mod vault;
 mod mcp;
 #[cfg(windows)]
 mod hello;
+#[cfg(desktop)]
+mod reminders;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -284,6 +286,40 @@ async fn mcp_extension() -> CmdResult<String> { Err("Only on PC.".into()) }
 #[tauri::command]
 async fn mcp_setup() -> CmdResult<Vec<String>> { Err("Only on PC.".into()) }
 
+// ---------- reminders ----------
+#[cfg(desktop)]
+struct Reminders(std::sync::Arc<reminders::Scheduler>);
+#[cfg(desktop)]
+static CLOSE_TO_TRAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Replaces the upcoming reminders (Windows/desktop). Android schedules them with the OS from the app.
+#[cfg(desktop)]
+#[tauri::command]
+fn reminders_set(state: State<Reminders>, items: Vec<reminders::Reminder>) -> CmdResult<()> { state.0.set(&items) }
+#[cfg(not(desktop))]
+#[tauri::command]
+fn reminders_set(items: Vec<serde_json::Value>) -> CmdResult<()> { let _ = items; Ok(()) }
+
+#[cfg(desktop)]
+#[tauri::command]
+fn reminders_test(state: State<Reminders>, item: reminders::Reminder) { state.0.add_test(item) }
+#[cfg(not(desktop))]
+#[tauri::command]
+fn reminders_test(item: serde_json::Value) { let _ = item; }
+
+/// Whether closing the window keeps Klepsydra running in the tray (so reminders can still pop up).
+#[cfg(desktop)]
+#[tauri::command]
+fn set_close_to_tray(on: bool) { CLOSE_TO_TRAY.store(on, std::sync::atomic::Ordering::SeqCst) }
+#[cfg(not(desktop))]
+#[tauri::command]
+fn set_close_to_tray(on: bool) { let _ = on; }
+
+#[cfg(desktop)]
+fn show_main(app: &tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("main") { let _ = w.show(); let _ = w.unminimize(); let _ = w.set_focus(); }
+}
+
 // ---------- updates ----------
 /// Reads the release manifest (latest.json).
 #[tauri::command]
@@ -357,7 +393,7 @@ fn tray(app: &mut tauri::App) -> tauri::Result<()> {
     let menu = Menu::with_items(app, &[&show, &lock, &quit])?;
     let mut tray = TrayIconBuilder::new().tooltip("Klepsydra").menu(&menu).show_menu_on_left_click(true)
         .on_menu_event(|app, ev| match ev.id.as_ref() {
-            "show" => if let Some(w) = app.get_webview_window("main") { let _ = w.show(); let _ = w.unminimize(); let _ = w.set_focus(); },
+            "show" => show_main(app),
             "lock" => {
                 if let Some(s) = app.try_state::<AppState>() { if let Ok(mut v) = s.0.lock() { v.lock(); } }
                 let _ = app.emit("lock-now", ());
@@ -373,6 +409,14 @@ fn tray(app: &mut tauri::App) -> tauri::Result<()> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default();
+    // Opening Klepsydra again (Start menu, shortcut) while it sits in the tray brings back the running copy.
+    #[cfg(desktop)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
+        .on_window_event(|w, ev| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = ev {
+                if CLOSE_TO_TRAY.load(std::sync::atomic::Ordering::SeqCst) { api.prevent_close(); let _ = w.hide(); }
+            }
+        });
     #[cfg(target_os = "android")]
     let builder = builder.plugin(tauri_plugin_biometric::init());
     builder
@@ -388,6 +432,16 @@ pub fn run() {
             tray(app)?;
             #[cfg(desktop)]
             {
+                use tauri_plugin_notification::NotificationExt;
+                let sched = std::sync::Arc::new(reminders::Scheduler::new(dir.join("reminders.json")));
+                app.manage(Reminders(sched.clone()));
+                let handle = app.handle().clone();
+                std::thread::spawn(move || sched.run(|r| {
+                    let _ = handle.notification().builder().title("Klepsydra reminder").body(&r.label).show();
+                }));
+            }
+            #[cfg(desktop)]
+            {
                 let handle = app.handle().clone();
                 mcp::start_server(move |call| { let _ = handle.emit("mcp-call", call); });
             }
@@ -397,6 +451,7 @@ pub fn run() {
             vault_status, vault_create, vault_unlock, vault_recover, vault_save, vault_lock,
             vault_change_password, vault_new_recovery_code, vault_export_backup, vault_restore_backup,
             vault_backup_text, vault_restore_text, vault_reset, breach_range,
+            reminders_set, reminders_test, set_close_to_tray,
             sync_pull, sync_push, sync_join, local_get, local_set, update_check, update_install,
             quick_status, quick_enable_key, quick_unlock_key, quick_disable, hello_enable, hello_unlock,
             mcp_set, mcp_reply, mcp_setup, mcp_extension

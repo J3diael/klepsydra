@@ -3,7 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { open as openFileDialog, save as saveFileDialog } from "@tauri-apps/plugin-dialog";
 import { readTextFile, writeTextFile } from "@tauri-apps/plugin-fs";
 import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
-import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
+import { isPermissionGranted, requestPermission, sendNotification, cancel as cancelNotifications, Schedule } from "@tauri-apps/plugin-notification";
 import "./style.css";
 import { version as APP_VERSION } from "../package.json";
 import { biometricCipher, checkStatus as bioStatus } from "@tauri-apps/plugin-biometric";
@@ -128,6 +128,7 @@ function save(){
   const json = JSON.stringify(S.d);
   saveChain = saveChain.then(() => api("vault_save", {data:json})).catch(e => toast("Couldn't save: " + (errText(e) || "unknown error")));
   if (typeof scheduleSync === "function") scheduleSync();
+  scheduleReminders();
   return saveChain;
 }
 function log(mod, act, name){
@@ -528,6 +529,7 @@ function enterApp(){
   renderSide(); go(S.view || "dashboard"); bump();
   quickRefresh().then(() => { if (S.key && S.view === "settings") render(); });
   if (syncCfg()) setTimeout(() => syncNow(), 300);
+  remLast = ""; scheduleReminders(); showMissed();
 }
 const isPhone = () => matchMedia("(max-width: 760px)").matches;
 function openDrawer(){ $("app").classList.add("drawer-open"); $("side").querySelector(".nav[aria-current=page], .nav")?.focus(); }
@@ -1134,7 +1136,7 @@ function editTask(x, after, preset){
       }},
       h("h2",null, isNew ? "Add task" : "Edit task"),
       field("Task", title), field("Notes", desc),
-      h("div",{class:"grid", style:"grid-template-columns:1fr 1fr;gap:0 .75rem"}, field("Due date", due), field("Time (reminder)", time), field("Repeat", rep), field("Priority", prio), field("List", list), field("Status", status)),
+      h("div",{class:"grid", style:"grid-template-columns:1fr 1fr;gap:0 .75rem"}, field("Due date", due), field("Time (reminds you)", time), field("Repeat", rep), field("Priority", prio), field("List", list), field("Status", status)),
       field("Tags", tags, "Separate with commas"),
       h("label",null,"Checklist"), subBox, newSub,
       h("div",{class:"row", style:"margin-top:1rem"},
@@ -1145,25 +1147,105 @@ function editTask(x, after, preset){
 }
 
 /* ================= REMINDERS ================= */
-// While Klepsydra is open (even minimised or in the tray), tasks with a time ping you.
+// Tasks with a due date and a time get a reminder from the operating system.
+// Android: scheduled with Android itself, so it arrives even when the app is closed.
+// Windows: the Rust side keeps {id, fire_at, label} in reminders.json (outside the vault) and pops it up
+// while Klepsydra is running, including when it's closed to the tray.
+// The reminder text is generic unless the person chooses to show task names (they'd sit unencrypted in that file / the OS).
+const REM_SEEN = "klepsydra.remSeen", REM_IDS = "klepsydra.remIds", REM_MAX = 60;
 const reminded = new Set();
-async function notify(title, body){
-  try {
-    let ok = await isPermissionGranted();
-    if (!ok) ok = (await requestPermission()) === "granted";
-    if (ok) sendNotification({title, body});
-  } catch {}
+const remTitles = () => S.d?.settings.remText === "title";
+const fireAt = x => (x.status !== "done" && x.due && x.time) ? new Date(x.due + "T" + x.time).getTime() : 0;
+const remLabel = x => remTitles() ? x.title : "You have a task due now. Open Klepsydra to see it.";
+async function notifyOk(){
+  try { let ok = await isPermissionGranted(); if (!ok) ok = (await requestPermission()) === "granted"; return ok; } catch { return false; }
 }
+// 32-bit id for Android from the task id and time, so the same reminder keeps the same id.
+function remNum(str){ let h = 0x811c9dc5; for (let i = 0; i < str.length; i++){ h ^= str.charCodeAt(i); h = Math.imul(h, 0x01000193); } return (h >>> 1) || 1; }
+function upcomingReminders(){
+  const t = Date.now();
+  return (S.d?.tasks || []).map(x => ({x, at:fireAt(x)})).filter(r => r.at > t).sort((a,b) => a.at - b.at).slice(0, REM_MAX)
+    .map(({x, at}) => ({id:x.id, fire_at:at, label:remLabel(x)}));
+}
+let remT, remLast = "";
+function scheduleReminders(){ clearTimeout(remT); remT = setTimeout(syncReminders, 400); }
+async function syncReminders(){
+  if (!S.d) return;
+  const items = upcomingReminders(), sig = JSON.stringify(items);
+  if (sig === remLast) return; remLast = sig;
+  try {
+    if (IS_ANDROID){
+      let old = []; try { old = JSON.parse(lsGet(REM_IDS)) || []; } catch {}
+      if (old.length) await cancelNotifications(old).catch(() => {});
+      if (items.length && !(await notifyOk())) return;
+      const ids = [];
+      for (const r of items){ const id = remNum(r.id + r.fire_at); ids.push(id);
+        sendNotification({id, title:"Klepsydra reminder", body:r.label, schedule:Schedule.at(new Date(r.fire_at), false, true)}); }
+      lsSet(REM_IDS, JSON.stringify(ids));
+    } else {
+      if (items.length) await notifyOk();
+      await api("reminders_set", {items});
+    }
+  } catch (e) { remLast = ""; console.warn("reminders", e); }
+}
+// In-app ping while unlocked (the OS notification is handled above). Also notes the last time this device
+// was awake to show reminders, so unlocking can list the ones that went by while it wasn't.
 function remindCheck(){
+  lsSet(REM_SEEN, String(Date.now()));
   if (!S.d) return;
   const n = new Date(), k = todayStr(), hm = pad(n.getHours())+":"+pad(n.getMinutes());
   for (const x of S.d.tasks){
     if (x.status !== "done" && x.due === k && x.time === hm && !reminded.has(x.id+k+hm)){
-      reminded.add(x.id+k+hm); beep(); toast("⏰ "+x.title); notify("Klepsydra reminder", x.title);
+      reminded.add(x.id+k+hm); beep(); toast("⏰ "+x.title);
     }
   }
 }
 setInterval(remindCheck, 20000);
+function missedReminders(){
+  const t = Date.now(), since = Math.max(+lsGet(REM_SEEN) || 0, t - 864e5);
+  return S.d.tasks.map(x => ({x, at:fireAt(x)})).filter(r => r.at > since && r.at <= t).sort((a,b) => a.at - b.at).map(r => r.x);
+}
+function showMissed(){
+  const xs = missedReminders(); lsSet(REM_SEEN, String(Date.now()));
+  if (!xs.length || $("dlg").open) return;
+  openDialog(close => h("div",null,
+    h("h2",null, xs.length === 1 ? "A reminder went by" : `${xs.length} reminders went by`),
+    h("p",{class:"small muted"},"These were due while Klepsydra was closed or locked, and aren't done yet."),
+    h("div",null, xs.slice(0,12).map(x => h("div",{class:"row", style:"padding:.35rem 0;border-bottom:1px solid var(--line)"},
+      h("span",{class:"grow"}, x.title), h("span",{class:"small muted"}, dueText(x.due, x.time)),
+      h("button",{class:"btn sm", type:"button", onclick: async e => { setStatus(x, "done"); await save(); e.currentTarget.replaceWith(h("span",{class:"small muted"},"Done ✓")); bump(); }},"Done")))),
+    h("div",{class:"row", style:"justify-content:flex-end;margin-top:.75rem"},
+      h("button",{class:"btn", type:"button", onclick:() => { close(); go("tasks"); }},"Open Tasks"),
+      h("button",{class:"btn primary", type:"button", onclick:() => { close(); render(); }},"OK"))));
+}
+async function setTrayClose(){ if (!IS_ANDROID) try { await api("set_close_to_tray", {on: prefs.trayClose !== false}); } catch {} }
+function remindersSection(sec){
+  const d = S.d;
+  const seg = h("div",{class:"seg", role:"group", "aria-label":"Reminder text"},
+    [["generic","Just \"a task is due\""],["title","The task's name"]].map(([v,l]) => h("button",{type:"button", "aria-pressed":String((d.settings.remText||"generic")===v),
+      onclick: async () => { d.settings.remText = v; await save(); remLast = ""; scheduleReminders(); render(); }}, l)));
+  const tray = prefs.trayClose !== false;
+  return sec("Reminders",
+    h("p",{class:"small", style:"margin-top:0"}, "Tasks with a date and a time remind you then. ",
+      IS_ANDROID ? "Android delivers them even when the app is closed." : "On this PC they pop up while Klepsydra is running: open, minimised or in the tray (next to the clock)."),
+    h("label",null,"What the reminder shows"), seg,
+    h("p",{class:"hint"}, (d.settings.remText||"generic") === "generic"
+      ? "Others glancing at your screen only see that something is due."
+      : "Task names will show on your lock screen and are kept unencrypted with the upcoming reminders on this device."),
+    IS_ANDROID ? null : h("div",{class:"row", style:"margin-top:.75rem"}, h("span",{class:"grow"},"Keep running in the tray when I close the window"),
+      h("button",{class:"btn sm"+(tray ? "" : " primary"), type:"button", onclick: async () => { prefs.trayClose = !tray; savePrefs(); await setTrayClose(); render(); }}, tray ? "Turn off" : "Turn on")),
+    IS_ANDROID || tray ? null : h("p",{class:"hint", style:"color:var(--danger)"},"With this off, closing the window quits Klepsydra and reminders won't pop up."),
+    h("div",{class:"row", style:"margin-top:.75rem"}, h("button",{class:"btn sm", type:"button", onclick: testReminder},"Send a test reminder")));
+}
+async function testReminder(){
+  if (!(await notifyOk())) return toast("Notifications are turned off for Klepsydra in your system settings.");
+  const at = Date.now() + 10000, body = "This is a test reminder from Klepsydra.";
+  try {
+    if (IS_ANDROID) sendNotification({id:remNum("test"+at), title:"Klepsydra reminder", body, schedule:Schedule.at(new Date(at), false, true)});
+    else await api("reminders_test", {item:{id:"test", fire_at:at, label:body}});
+    toast("A test reminder will pop up in about 10 seconds.");
+  } catch (e) { toast("Couldn't schedule it: " + (errText(e) || "")); }
+}
 
 /* ================= IMPORT FROM THE KLEPSYDRA WEB APP ================= */
 function importKlepsydraWeb(){
@@ -1983,7 +2065,7 @@ async function syncNow(manual){
           next.sync = S.d.sync; S.d = next;
           SY.applying = true;
           try { await api("vault_save", {data:JSON.stringify(S.d)}); } finally { SY.applying = false; }
-          render(); renderSide();
+          render(); renderSide(); scheduleReminders();
         }
         if (normData(next) === normData(remote)){
           await api("local_set", {key:"sync", value:JSON.stringify({etag:pulled.etag, base:JSON.stringify(remote)})});
@@ -2250,6 +2332,7 @@ function vSettings(){
           h("button",{class:"btn", type:"button", onclick:changeMaster},"Change master password"),
           h("button",{class:"btn", type:"button", onclick:newCode},"Make a new recovery code"))),
       syncSection(sec),
+      remindersSection(sec),
       claudeSection(sec),
       sec("Backup & data",
         h("p",{class:"small", style:"margin-top:0"}, "Your data lives in one encrypted file on this computer. If the computer breaks or is lost, only a backup can bring it back. Backups are encrypted, so Google Drive or a USB stick is fine."),
@@ -2327,7 +2410,7 @@ function resetVault(){
 async function start(){
   listen("lock-now", () => { if (S.key) lock(); }).catch(() => {});
   listen("mcp-call", onMcpCall).catch(() => {});
-  mcpSync();
+  mcpSync(); setTrayClose();
   try {
     const st = await api("vault_status");
     if (st.exists) lock({auto:true}); else gate("g-create");

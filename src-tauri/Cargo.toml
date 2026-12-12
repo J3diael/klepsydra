@@ -1,6 +1,6 @@
 [package]
 name = "klepsydra"
-version = "0.9.2"
+version = "0.10.0"
 description = "Klepsydra: a private, offline Life OS"
 authors = ["JEDIAEL"]
 edition = "2021"
@@ -34,6 +34,9 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["Security_Credentials_UI", "Foundation", "Win32_Foundation", "Win32_System_WinRT", "Win32_Security_Cryptography"] }
 windows-future = "0.3"
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-single-instance = "2"
 
 [target.'cfg(target_os = "android")'.dependencies]
 tauri-plugin-biometric = "2"

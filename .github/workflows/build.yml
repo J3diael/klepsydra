@@ -89,6 +89,9 @@ jobs:
           npx tauri android init --ci
           # Fingerprint unlock: the biometric plugin only exists in the Android build.
           printf '%s' '{"identifier":"mobile","platforms":["android"],"windows":["main"],"permissions":["biometric:default","biometric:allow-biometric-cipher"]}' > src-tauri/capabilities/mobile.json
+          # Reminders: let Android fire them on the minute (sideloaded app, so USE_EXACT_ALARM is fine).
+          sed -i 's#<application#<uses-permission android:name="android.permission.USE_EXACT_ALARM" />\n    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32" />\n    <application#' src-tauri/gen/android/app/src/main/AndroidManifest.xml
+          grep -q USE_EXACT_ALARM src-tauri/gen/android/app/src/main/AndroidManifest.xml
           npx tauri icon app-icon.png
           npx tauri android build --apk --target aarch64 --ci
 
