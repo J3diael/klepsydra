@@ -1,4 +1,6 @@
 mod vault;
+#[cfg(windows)]
+mod hello;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -164,6 +166,80 @@ fn local_set(state: State<AppState>, key: String, value: Option<String>) -> CmdR
     with(&state, |v| v.local_set(&key, value.as_deref()))
 }
 
+// ---------- quick unlock: fingerprint on phones, Windows Hello on PC ----------
+#[derive(serde::Serialize)]
+struct QuickStatus { kind: &'static str, available: bool, on: bool }
+
+#[tauri::command]
+async fn quick_status(state: State<'_, AppState>) -> CmdResult<QuickStatus> {
+    let on = with(&state, |v| Ok(v.quick_on()))?;
+    #[cfg(windows)]
+    { let available = tauri::async_runtime::spawn_blocking(hello::available).await.unwrap_or(false); return Ok(QuickStatus { kind: "windows", available, on }); }
+    #[cfg(target_os = "android")]
+    { return Ok(QuickStatus { kind: "android", available: true, on }); }
+    #[allow(unreachable_code)]
+    Ok(QuickStatus { kind: "none", available: false, on })
+}
+
+/// Phones: hands the device key to the app, which locks it in the fingerprint keystore.
+#[tauri::command]
+async fn quick_enable_key(state: State<'_, AppState>) -> CmdResult<String> {
+    use base64::Engine;
+    with(&state, |v| v.quick_enable()).map(|k| base64::engine::general_purpose::STANDARD.encode(k.as_ref()))
+}
+
+/// Phones: unlocks with the device key the fingerprint keystore gave back.
+#[tauri::command]
+async fn quick_unlock_key(state: State<'_, AppState>, key: String) -> CmdResult<String> {
+    use base64::Engine;
+    let bk = zeroize::Zeroizing::new(base64::engine::general_purpose::STANDARD.decode(key.trim()).map_err(|_| "quick_failed".to_string())?);
+    with(&state, |v| v.quick_unlock(&bk)).map_err(|_| "quick_failed".to_string())
+}
+
+#[tauri::command]
+async fn quick_disable(state: State<'_, AppState>) -> CmdResult<()> {
+    with(&state, |v| v.quick_disable())
+}
+
+#[cfg(windows)]
+fn hwnd_of(window: &tauri::WebviewWindow) -> CmdResult<isize> {
+    window.hwnd().map(|h| h.0 as isize).map_err(|e| e.to_string())
+}
+
+/// PC: asks Windows Hello, then stores the device key so only this Windows account can read it.
+#[cfg(windows)]
+#[tauri::command]
+async fn hello_enable(state: State<'_, AppState>, window: tauri::WebviewWindow) -> CmdResult<()> {
+    let hwnd = hwnd_of(&window)?;
+    let ok = tauri::async_runtime::spawn_blocking(move || hello::verify(hwnd, "Turn on Windows Hello for Klepsydra")).await.map_err(|e| e.to_string())??;
+    if !ok { return Err("quick_cancelled".into()); }
+    with(&state, |v| {
+        let bk = v.quick_enable()?;
+        let blob = hello::protect(bk.as_ref()).map_err(vault::VaultError::Io)?;
+        v.os_blob_set(&blob)
+    })
+}
+
+#[cfg(windows)]
+#[tauri::command]
+async fn hello_unlock(state: State<'_, AppState>, window: tauri::WebviewWindow) -> CmdResult<String> {
+    let hwnd = hwnd_of(&window)?;
+    let ok = tauri::async_runtime::spawn_blocking(move || hello::verify(hwnd, "Unlock Klepsydra")).await.map_err(|e| e.to_string())??;
+    if !ok { return Err("quick_cancelled".into()); }
+    with(&state, |v| {
+        let blob = v.os_blob_get()?.ok_or(vault::VaultError::WrongSecret)?;
+        let bk = zeroize::Zeroizing::new(hello::unprotect(&blob).map_err(|_| vault::VaultError::WrongSecret)?);
+        v.quick_unlock(&bk)
+    }).map_err(|_| "quick_failed".to_string())
+}
+
+#[cfg(not(windows))]
+#[tauri::command]
+async fn hello_enable() -> CmdResult<()> { Err("Windows Hello is only on PC.".into()) }
+#[cfg(not(windows))]
+#[tauri::command]
+async fn hello_unlock() -> CmdResult<String> { Err("Windows Hello is only on PC.".into()) }
+
 // ---------- updates ----------
 /// Reads the release manifest (latest.json).
 #[tauri::command]
@@ -252,7 +328,10 @@ fn tray(app: &mut tauri::App) -> tauri::Result<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(tauri_plugin_biometric::init());
+    builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_fs::init())
@@ -269,7 +348,8 @@ pub fn run() {
             vault_status, vault_create, vault_unlock, vault_recover, vault_save, vault_lock,
             vault_change_password, vault_new_recovery_code, vault_export_backup, vault_restore_backup,
             vault_backup_text, vault_restore_text, vault_reset, breach_range,
-            sync_pull, sync_push, sync_join, local_get, local_set, update_check, update_install
+            sync_pull, sync_push, sync_join, local_get, local_set, update_check, update_install,
+            quick_status, quick_enable_key, quick_unlock_key, quick_disable, hello_enable, hello_unlock
         ])
         .run(tauri::generate_context!())
         .expect("error while running Klepsydra");

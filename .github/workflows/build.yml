@@ -87,6 +87,8 @@ jobs:
         run: |
           export NDK_HOME="$ANDROID_HOME/ndk/27.0.12077973"
           npx tauri android init --ci
+          # Fingerprint unlock: the biometric plugin only exists in the Android build.
+          printf '%s' '{"identifier":"mobile","platforms":["android"],"windows":["main"],"permissions":["biometric:default","biometric:allow-biometric-cipher"]}' > src-tauri/capabilities/mobile.json
           npx tauri icon app-icon.png
           npx tauri android build --apk --target aarch64 --ci
 

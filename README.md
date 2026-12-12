@@ -26,6 +26,7 @@ Old HTML Jediael or My Vault backups go in through **Settings → Import from Je
 5. Android app (v0.5): APK built by GitHub Actions. 
 6. Offline-first sync between devices (v0.6): end-to-end encrypted, through your own relay in `sync-server/` (a Vercel function with private Blob storage). The relay only stores locked data.
 7. In-app updates (v0.7): each release publishes `latest.json`; the apps check it and update with one click (Windows installs and reopens; Android downloads the APK).
+8. Fingerprint and menu (v0.8): fingerprint unlock on Android (key sealed in the Android Keystore) and Windows Hello on PC (key protected by Windows DPAPI); a collapsible menu; Lucide icons; brand logos from simple-icons (CC0) for vault and subscription entries, bundled so nothing is fetched online.
 
 ## For developers
 

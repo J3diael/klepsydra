@@ -358,6 +358,45 @@ impl Vault {
         }
         Ok(())
     }
+    // ---------- quick unlock (fingerprint / Windows Hello) ----------
+    /// Makes a fresh device key that can unlock this vault without the password.
+    /// The caller protects it with the phone's fingerprint keystore or Windows.
+    pub fn quick_enable(&self) -> R<Zeroizing<[u8; 32]>> {
+        let dek = self.dek.as_ref().ok_or(VaultError::Locked)?;
+        let bk = Zeroizing::new(rand_bytes::<32>());
+        let (nonce, ct) = seal(&bk, dek.as_ref());
+        let blob = [nonce, ct].concat();
+        self.conn()?.execute("INSERT OR REPLACE INTO kv (k, v) VALUES ('local:quick', ?1)", params![blob])?;
+        Ok(bk)
+    }
+    pub fn quick_on(&self) -> bool { matches!(self.get("local:quick"), Ok(Some(_))) }
+    pub fn quick_disable(&self) -> R<()> {
+        if self.path.exists() { self.conn()?.execute("DELETE FROM kv WHERE k IN ('local:quick', 'local:quick_os')", [])?; }
+        Ok(())
+    }
+    pub fn quick_unlock(&mut self, bk: &[u8]) -> R<String> {
+        if bk.len() != 32 { return Err(VaultError::WrongSecret); }
+        let blob = self.get("local:quick")?.ok_or(VaultError::WrongSecret)?;
+        if blob.len() < 13 { return Err(VaultError::WrongSecret); }
+        let mut key = Zeroizing::new([0u8; 32]);
+        key.copy_from_slice(bk);
+        let raw = open(&key, &blob[..12], &blob[12..])?;
+        if raw.len() != 32 { return Err(VaultError::BadBackup); }
+        let mut dek = Zeroizing::new([0u8; 32]);
+        dek.copy_from_slice(&raw);
+        let json = self.decrypt_data(&dek)?;
+        self.dek = Some(dek);
+        Ok(json)
+    }
+    /// Raw per-device bytes that are already protected by the OS (Windows DPAPI).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn os_blob_get(&self) -> R<Option<Vec<u8>>> { self.get("local:quick_os") }
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn os_blob_set(&self, blob: &[u8]) -> R<()> {
+        self.conn()?.execute("INSERT OR REPLACE INTO kv (k, v) VALUES ('local:quick_os', ?1)", params![blob])?;
+        Ok(())
+    }
+
     fn clear_local(&self) -> R<()> {
         if self.path.exists() { self.conn()?.execute("DELETE FROM kv WHERE k LIKE 'local:%'", [])?; }
         Ok(())
@@ -472,6 +511,33 @@ mod tests {
         a.restore_json(env2.as_bytes()).unwrap();
         a.unlock("new password here!!").unwrap();
         assert_eq!(a.local_get("state").unwrap(), None);
+    }
+
+    #[test]
+    fn quick_unlock_round_trip() {
+        let p = tmp("quick");
+        let mut v = Vault::with_kdf(p.clone(), fast());
+        v.create("correct horse battery", r#"{"a":1}"#).unwrap();
+        assert!(!v.quick_on());
+        let bk = v.quick_enable().unwrap();
+        assert!(v.quick_on());
+        v.lock();
+        assert!(v.quick_unlock(&[7u8; 32]).is_err());
+        assert_eq!(v.quick_unlock(bk.as_ref()).unwrap(), r#"{"a":1}"#);
+        // still works after a password change (same data key)
+        v.change_password("correct horse battery", "another long password").unwrap();
+        v.lock();
+        assert!(v.quick_unlock(bk.as_ref()).is_ok());
+        // restoring a backup clears it
+        let b = v.backup_json().unwrap();
+        v.restore_json(b.as_bytes()).unwrap();
+        assert!(!v.quick_on());
+        assert!(v.quick_unlock(bk.as_ref()).is_err());
+        v.unlock("another long password").unwrap();
+        v.quick_enable().unwrap();
+        v.quick_disable().unwrap();
+        assert!(!v.quick_on());
+        let _ = std::fs::remove_file(p);
     }
 
     #[test]

@@ -45,6 +45,7 @@
 <section id="g-unlock" class="gate hidden">
   <div class="brand"><div class="logo">K</div><h1>Klepsydra</h1></div>
   <p class="muted" id="u-hello">Locked.</p>
+  <button class="btn primary quick hidden" type="button" id="u-quick"></button>
   <form class="card" id="f-unlock" autocomplete="off">
     <label for="u-pw" style="margin-top:0">Master password</label>
     <input id="u-pw" type="password" autocomplete="current-password" required>
@@ -66,7 +67,9 @@
 
 <!-- ======= App ======= -->
 <div class="app hidden" id="app">
+  <header class="topbar" id="topbar"></header>
   <nav class="side" id="side" aria-label="Sections"></nav>
+  <div class="scrim" id="scrim"></div>
   <main class="main" id="main"></main>
 </div>
 

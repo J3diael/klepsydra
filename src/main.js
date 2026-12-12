@@ -6,6 +6,9 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
 import "./style.css";
 import { version as APP_VERSION } from "../package.json";
+import { biometricCipher } from "@tauri-apps/plugin-biometric";
+import { svgIcon } from "./icons.js";
+import { BRANDS, TILES } from "./brands.js";
 if (/Android/i.test(navigator.userAgent)) document.documentElement.classList.add("android");
 
 (() => {
@@ -19,11 +22,14 @@ const STATUSES = [["todo","To Do"],["doing","In Progress"],["done","Completed"]]
 const PRIOS = [["","None"],["low","Low"],["med","Medium"],["high","High"]];
 const CLOCKS = [["Manila","Asia/Manila"],["Tokyo","Asia/Tokyo"],["London","Europe/London"],["New York","America/New_York"]];
 const VIEWS = [
-  ["dashboard","Dashboard","◧"],["tasks","Tasks","☑"],["focus","Focus","⏳"],["habits","Habits","◎"],["calendar","Calendar","▦"],
-  ["journal","Journal","✍"],["notes","Notes","✎"],["vault","Vault","🔑"],["auth","2FA codes","🔐"],["income","Income","₱"],["budget","Budget","⚖"],
-  ["subs","Subscriptions","↻"],["folders","Folders","▤"],["favorites","Favorites","★"],
-  ["generator","Generator","⚄"],["activity","Activity","↺"],["settings","Settings","⚙"]
+  ["dashboard","Dashboard"],["tasks","Tasks"],["focus","Focus"],["habits","Habits"],["calendar","Calendar"],
+  ["journal","Journal"],["notes","Notes"],["vault","Vault"],["auth","2FA codes"],["income","Income"],["budget","Budget"],
+  ["subs","Subscriptions"],["folders","Folders"],["favorites","Favorites"],
+  ["generator","Generator"],["activity","Activity"],["settings","Settings"]
 ];
+const NAV_GROUPS = [["Plan",["dashboard","tasks","habits","focus","calendar","journal","notes"]],["Money",["income","budget","subs"]],["Passwords",["vault","auth","generator"]],["More",["favorites","folders","activity","settings"]]];
+const pageLabel = id => (VIEWS.find(v => v[0] === id) || [id, id])[1];
+const icon = (name, size) => h("span",{class:"ic", "aria-hidden":"true", html:svgIcon(name, size)});
 
 /* ================= helpers ================= */
 const $ = id => document.getElementById(id);
@@ -67,7 +73,7 @@ function toast(msg){ const t = $("toast"); t.textContent = msg; t.classList.add(
 
 /* ================= prefs (non-secret) ================= */
 let prefs = (() => { try { return JSON.parse(lsGet(PREF)) || {}; } catch { return {}; } })();
-prefs = Object.assign({theme:"system", accent:"green", font:"normal", name:""}, prefs);
+prefs = Object.assign({theme:"system", accent:"green", font:"normal", name:"", navMini:false}, prefs);
 function savePrefs(){ lsSet(PREF, JSON.stringify(prefs)); applyPrefs(); }
 function applyPrefs(){
   const r = document.documentElement;
@@ -143,11 +149,12 @@ async function copy(text, what){
 /* ================= auto-lock ================= */
 let lockT, hiddenAt = 0;
 // Auto-lock waits while a focus timer is running, so a Pomodoro is never lost.
-const autoLock = () => (typeof F !== "undefined" && (F.run || now() - F.endedAt < 120000)) ? bump() : lock();
+const autoLock = () => (typeof F !== "undefined" && (F.run || now() - F.endedAt < 120000)) ? bump() : lock({auto:true});
 function bump(){ if (!S.key) return; clearTimeout(lockT); const m = S.d.settings.autoLock; if (m) lockT = setTimeout(autoLock, m*60000); }
 ["pointerdown","keydown","scroll","touchstart"].forEach(e => document.addEventListener(e, bump, {passive:true}));
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) hiddenAt = now();
+  else if (!S.key && QK.pending){ QK.pending = false; if (!$("g-unlock").classList.contains("hidden")) quickUnlock(); }
   else if (S.key && hiddenAt && S.d.settings.autoLock && now()-hiddenAt > S.d.settings.autoLock*60000) autoLock();
 });
 
@@ -156,17 +163,25 @@ function gate(id){
   for (const g of ["g-unsupported","g-create","g-recovery","g-unlock"]) $(g).classList.toggle("hidden", g !== id);
   $("app").classList.toggle("hidden", id !== "app");
 }
-function lock(){
-  clearTimeout(lockT); clearInterval(S.ui.clockT);
+function lock(opts){
+  clearTimeout(lockT); closeDrawer(); clearInterval(S.ui.clockT);
   if ($("dlg").open) $("dlg").close();
   const pending = saveChain;
   S.key = false; S.d = null; S.ui = {}; clearTimeout(SY.timer); SY.status = "";
   pending.finally(() => api("vault_lock").catch(() => {}));
-  $("main").replaceChildren(); $("side").replaceChildren();
+  $("main").replaceChildren(); $("side").replaceChildren(); $("topbar").replaceChildren();
   $("u-pw").value = ""; $("u-err").textContent = "";
   $("f-recover").classList.add("hidden"); $("f-unlock").classList.remove("hidden");
   $("u-hello").textContent = prefs.name ? `Welcome back, ${prefs.name}. Locked.` : "Locked.";
-  gate("g-unlock"); setTimeout(() => $("u-pw").focus(), 0);
+  gate("g-unlock");
+  $("u-quick").classList.add("hidden");
+  quickRefresh().then(q => {
+    if (!q.on || S.key) return;
+    $("u-quick").replaceChildren(icon(q.kind === "windows" ? "hello" : "fingerprint", 22), `Unlock with ${quickName()}`);
+    $("u-quick").classList.remove("hidden");
+    if (opts?.auto) { if (document.hidden) QK.pending = true; else quickUnlock(); }
+  });
+  if (!(opts?.auto && QK.on)) setTimeout(() => $("u-pw").focus(), 0);
 }
 
 $("f-create").addEventListener("submit", async e => {
@@ -207,6 +222,7 @@ $("f-unlock").addEventListener("submit", async e => {
   finally { $("u-btn").disabled = false; $("u-btn").textContent = "Unlock"; }
 });
 $("c-join").onclick = () => joinFromDevice();
+$("u-quick").onclick = () => quickUnlock();
 $("u-forgot").onclick = () => { $("f-recover").classList.remove("hidden"); $("rc-code").focus(); };
 $("rc-cancel").onclick = () => $("f-recover").classList.add("hidden");
 $("f-recover").addEventListener("submit", async e => {
@@ -226,6 +242,70 @@ $("f-recover").addEventListener("submit", async e => {
   } catch (err) { $("rc-err").textContent = errText(err) || "That recovery code doesn't match this vault."; }
   finally { $("rc-btn").disabled = false; }
 });
+
+/* ================= quick unlock: fingerprint (phone) / Windows Hello (PC) ================= */
+const BIO_LS = "klepsydra.bio";   // the device key, sealed by the phone's fingerprint keystore
+const QK = {kind:"none", available:false, on:false, pending:false, busy:false};
+async function quickRefresh(){
+  try { Object.assign(QK, await api("quick_status")); } catch {}
+  if (QK.kind === "android" && !lsGet(BIO_LS)) QK.on = false;
+  return QK;
+}
+const quickName = () => QK.kind === "windows" ? "Windows Hello" : "fingerprint";
+const isCancel = err => /cancel|user_?cancel|negative|dismiss/i.test(String(err?.code || "") + " " + String(err?.message ?? err));
+async function quickOff(){ try { await api("quick_disable"); } catch {} lsDel(BIO_LS); QK.on = false; }
+async function quickUnlock(){
+  if (QK.busy || S.key) return;
+  QK.busy = true; $("u-err").textContent = "";
+  try {
+    let json;
+    if (QK.kind === "android"){
+      const r = await biometricCipher("Unlock Klepsydra", {dataToDecrypt:lsGet(BIO_LS), title:"Unlock Klepsydra", subtitle:"Touch the fingerprint sensor", cancelTitle:"Use password"});
+      json = await api("quick_unlock_key", {key:r.data});
+    } else json = await api("hello_unlock");
+    S.d = migrate(JSON.parse(json)); S.key = true;
+    $("u-pw").value = ""; $("u-err").textContent = "";
+    enterApp();
+  } catch (err) {
+    if (isCancel(err)) { setTimeout(() => $("u-pw").focus(), 0); return; }
+    const m = String(err?.message ?? err);
+    if (m === "quick_failed" || /invalidat/i.test(m)){
+      await quickOff(); $("u-quick").classList.add("hidden");
+      $("u-err").textContent = `${quickName() === "fingerprint" ? "Fingerprint" : "Windows Hello"} unlock was reset, maybe because a fingerprint was added or changed. Unlock with your password, then turn it on again in Settings.`;
+    } else $("u-err").textContent = `Couldn't unlock with ${quickName()}. Use your master password.`;
+  } finally { QK.busy = false; }
+}
+async function quickEnable(){
+  try {
+    if (QK.kind === "android"){
+      const key = await api("quick_enable_key");
+      const r = await biometricCipher("Turn on fingerprint unlock", {dataToEncrypt:key, title:"Turn on fingerprint unlock", subtitle:"Touch the fingerprint sensor", cancelTitle:"Cancel"});
+      if (!r?.data || !lsSet(BIO_LS, r.data)) throw new Error("Couldn't save the fingerprint key on this phone.");
+    } else await api("hello_enable");
+    QK.on = true; log("Security","turned on", (QK.kind === "windows" ? "Windows Hello" : "Fingerprint")+" unlock"); await save();
+    toast(`${QK.kind === "windows" ? "Windows Hello" : "Fingerprint"} unlock is on.`);
+  } catch (err) {
+    await quickOff();
+    if (!isCancel(err)) toast("Couldn't turn it on: " + (errText(err) || "unknown error"));
+  }
+  render();
+}
+async function quickDisable(){
+  await quickOff(); log("Security","turned off", (QK.kind === "windows" ? "Windows Hello" : "Fingerprint")+" unlock"); await save();
+  toast("Turned off. Use your master password to unlock."); render();
+}
+function quickRow(){
+  if (QK.kind === "none") return null;
+  const win = QK.kind === "windows", name = win ? "Windows Hello" : "fingerprint";
+  const hint = win
+    ? (QK.available ? "Use your fingerprint, face or Windows PIN instead of typing the master password." : "Set up Windows Hello first: Windows Settings → Accounts → Sign-in options. Then come back here.")
+    : "Use your fingerprint instead of typing the master password. If you add or change a fingerprint on your phone, turn this on again.";
+  return h("div",{style:"margin-top:.9rem"},
+    h("div",{class:"row"}, icon(win ? "hello" : "fingerprint"), h("span",{class:"grow", style:"font-weight:600"}, `Unlock with ${name}`),
+      QK.on ? h("button",{class:"btn sm", type:"button", onclick:quickDisable},"Turn off")
+            : h("button",{class:"btn sm primary", type:"button", disabled: win && !QK.available ? true : null, onclick:quickEnable},"Turn on")),
+    h("div",{class:"hint"}, QK.on ? `On. ${hint}` : hint));
+}
 
 /* ================= restore / import ================= */
 function pickFile(accept, cb){
@@ -252,23 +332,44 @@ function enterApp(){
   gate("app");
   prefs.name = S.d.profile.name; savePrefs();
   renderSide(); go(S.view || "dashboard"); bump();
+  quickRefresh().then(() => { if (S.key && S.view === "settings") render(); });
   if (syncCfg()) setTimeout(() => syncNow(), 300);
 }
+const isPhone = () => matchMedia("(max-width: 760px)").matches;
+function openDrawer(){ $("app").classList.add("drawer-open"); $("side").querySelector(".nav[aria-current=page], .nav")?.focus(); }
+function closeDrawer(){ $("app")?.classList.remove("drawer-open"); }
+function toggleMini(){ prefs.navMini = !prefs.navMini; savePrefs(); renderSide(); }
 function renderSide(){
+  const mini = prefs.navMini && !isPhone();
+  $("app").classList.toggle("mini", mini);
+  const navBtn = id => h("button",{class:"nav", type:"button", title: mini ? pageLabel(id) : null, "aria-label": mini ? pageLabel(id) : null, "aria-current": S.view===id ? "page" : null, onclick:() => go(id)}, icon(id), h("span",{class:"lbl"}, pageLabel(id)));
   $("side").replaceChildren(...[
-    h("div",{class:"brand"}, h("div",{class:"logo"},"K"), h("strong",null,"Klepsydra")),
-    VIEWS.map(([id,label,ic]) => h("button",{class:"nav", type:"button", "aria-current": S.view===id ? "page" : null, onclick:() => go(id)}, h("span",{class:"ic","aria-hidden":"true"},ic), label)),
-    h("div",{class:"foot"}, syncCfg() ? h("div",{id:"sync-st", class:"small muted", style:"padding:0 .75rem .4rem"}, SY.status) : null, h("button",{class:"nav", type:"button", onclick:lock}, h("span",{class:"ic","aria-hidden":"true"},"🔒"), "Lock"))
+    h("div",{class:"side-head"},
+      h("div",{class:"brand"}, h("div",{class:"logo"},"K"), h("strong",{class:"lbl"},"Klepsydra")),
+      h("button",{class:"iconbtn only-desk", type:"button", title: mini ? "Expand menu" : "Collapse menu", "aria-label": mini ? "Expand menu" : "Collapse menu", "aria-expanded":String(!mini), onclick:toggleMini, html:svgIcon(mini ? "expand" : "collapse")}),
+      h("button",{class:"iconbtn only-phone", type:"button", title:"Close menu", "aria-label":"Close menu", onclick:closeDrawer, html:svgIcon("close")})),
+    NAV_GROUPS.map(([g, ids]) => h("div",{class:"nav-group"}, h("div",{class:"nav-h lbl"}, g), ids.map(navBtn))),
+    h("div",{class:"foot"}, syncCfg() ? h("div",{id:"sync-st", class:"small muted lbl", style:"padding:0 .75rem .4rem"}, SY.status) : null,
+      h("button",{class:"nav", type:"button", title: mini ? "Lock" : null, "aria-label": mini ? "Lock" : null, onclick:() => lock()}, icon("lock"), h("span",{class:"lbl"},"Lock")))
   ].flat());
+  $("topbar").replaceChildren(
+    h("button",{class:"iconbtn", type:"button", title:"Menu", "aria-label":"Open menu", onclick:openDrawer, html:svgIcon("menu", 22)}),
+    h("div",{class:"tb-title"}, icon(S.view, 18), h("span",null, pageLabel(S.view))),
+    h("button",{class:"iconbtn", type:"button", title:"Lock", "aria-label":"Lock", onclick:() => lock(), html:svgIcon("lock", 20)}));
 }
+$("scrim").onclick = closeDrawer;
+document.addEventListener("keydown", e => { if (e.key === "Escape" && $("app").classList.contains("drawer-open")) closeDrawer(); });
+matchMedia("(max-width: 760px)").addEventListener?.("change", () => { closeDrawer(); if (S.key) renderSide(); });
 function go(view, ui){
   clearInterval(S.ui.clockT);
   S.view = view; S.ui = Object.assign({}, ui||{});
-  renderSide(); render(); window.scrollTo(0,0);
+  closeDrawer(); renderSide(); render(); window.scrollTo(0,0);
 }
 function render(){
   const fn = {dashboard:vDashboard, vault:vVault, notes:vNotes, tasks:vTasks, calendar:vCalendar, income:vIncome, folders:vFolders, favorites:vFavorites, generator:vGenerator, activity:vActivity, settings:vSettings, focus:vFocus, auth:vAuth, habits:vHabits, journal:vJournal, budget:vBudget, subs:vSubs}[S.view] || vDashboard;
   $("main").replaceChildren(fn());
+  const h1 = $("main").querySelector(".head > h1");
+  if (h1 && h1.textContent.trim() === pageLabel(S.view)) h1.classList.add("dup");
 }
 function head(title, ...right){ return h("div",{class:"head"}, h("h1",null,title), right); }
 
@@ -307,7 +408,44 @@ function meter(pw){ const s = strength(pw); return h("div",null, h("div",{class:
 function reusedSet(){ const c = {}; for (const l of S.d.logins) if (l.pw) c[l.pw] = (c[l.pw]||0)+1; return new Set(Object.keys(c).filter(k => c[k] > 1)); }
 
 /* ================= common bits ================= */
+const brandKey = s => String(s||"").toLowerCase().replace(/\+/g,"plus").replace(/[^a-z0-9]/g,"");
+const BRAND_IDX = new Map();
+for (const b of BRANDS) for (const n of b[3]) if (!BRAND_IDX.has(n)) BRAND_IDX.set(n, {icon:b});
+for (const t of TILES) for (const n of t[4]) if (!BRAND_IDX.has(n)) BRAND_IDX.set(n, {tile:t});
+const HOST_BRAND = {"mail.google.com":"gmail","drive.google.com":"googledrive","photos.google.com":"googlephotos","calendar.google.com":"googlecalendar","meet.google.com":"googlemeet",
+  "music.youtube.com":"youtubemusic","claude.ai":"claude","chatgpt.com":"chatgpt","chat.openai.com":"chatgpt","openai.com":"chatgpt","twitter.com":"x","outlook.com":"outlook","outlook.live.com":"outlook","live.com":"microsoft",
+  "primevideo.com":"primevideo","disneyplus.com":"disneyplus","linkedin.com":"linkedin","canva.com":"canva"};
+// Words too common to trust when they aren't the first word of a name.
+const BRAND_STOP = new Set(["line","max","signal","wise","target","render","linear","loom","ghost","smart","globe","mega","visa","grab","threads","proton","notion","drive","photos","office","prime","live","origin","copilot","gemini","disney","booking","google","apple","meta"]);
+function findBrand(...texts){
+  const cands = [];
+  for (const t of texts){
+    const raw = String(t||"").trim(); if (!raw) continue;
+    if (/^(https?:\/\/)?[\w-]+(\.[\w-]+)+/i.test(raw) && !/\s/.test(raw)){
+      const hn = host(raw).toLowerCase();
+      if (HOST_BRAND[hn]) cands.push(HOST_BRAND[hn]);
+      const labels = hn.split(".");
+      for (let i = labels.length-2; i >= 0; i--) cands.push(brandKey(labels[i]));
+      continue;
+    }
+    const ws = raw.toLowerCase().replace(/\+/g," plus").split(/[^a-z0-9]+/).filter(Boolean);
+    for (let i = ws.length; i >= 1; i--) cands.push(ws.slice(0,i).join(""));
+    for (const w of ws.slice(1)) if (w.length >= 4 && !BRAND_STOP.has(w)) cands.push(w);
+  }
+  for (const c of cands) if (c && BRAND_IDX.has(c)) return BRAND_IDX.get(c);
+  return null;
+}
+function lightColor(hex){ const n = parseInt(hex.slice(1),16), r = n>>16, g = n>>8&255, b = n&255; return (0.299*r + 0.587*g + 0.114*b) > 170; }
 function avatar(text, seed){
+  const br = findBrand(seed, text);
+  if (br?.icon){
+    const [, title, color, , path] = br.icon, light = lightColor(color);
+    return h("div",{class:"av brand", style:`background:${color}`, title, "aria-hidden":"true", html:`<svg viewBox="0 0 24 24" width="60%" height="60%" fill="${light ? "#111" : "#fff"}"><path d="${path}"/></svg>`});
+  }
+  if (br?.tile){
+    const [, title, color, letters] = br.tile;
+    return h("div",{class:"av brand", style:`background:${color};color:${lightColor(color) ? "#111" : "#fff"};font-size:${letters.length > 2 ? ".72rem" : letters.length > 1 ? ".85rem" : "1rem"};text-transform:none`, title, "aria-hidden":"true"}, letters);
+  }
   const col = FOLDER_COLORS[[...String(seed||text||"?")].reduce((a,c)=>a+c.charCodeAt(0),0) % FOLDER_COLORS.length];
   return h("div",{class:"av", style:`background:${col}`, "aria-hidden":"true"}, (text||"?").trim()[0] || "?");
 }
@@ -1820,6 +1958,7 @@ function vSettings(){
       sec("Security",
         h("div",{class:"row"}, h("span",{class:"grow"},"Lock after no activity"), lockSel),
         h("div",{class:"row", style:"margin-top:.6rem"}, h("span",{class:"grow"},"Clear copied passwords after"), clipSel),
+        quickRow(),
         h("div",{class:"row", style:"margin-top:1rem"},
           h("button",{class:"btn", type:"button", onclick:changeMaster},"Change master password"),
           h("button",{class:"btn", type:"button", onclick:newCode},"Make a new recovery code"))),
@@ -1901,7 +2040,7 @@ async function start(){
   listen("lock-now", () => { if (S.key) lock(); }).catch(() => {});
   try {
     const st = await api("vault_status");
-    if (st.exists) lock(); else gate("g-create");
+    if (st.exists) lock({auto:true}); else gate("g-create");
   } catch (err) {
     gate("g-unsupported");
     $("g-unsupported").querySelector("p").textContent = "Klepsydra couldn't start: " + (errText(err) || "unknown error");
