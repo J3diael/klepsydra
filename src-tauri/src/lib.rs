@@ -423,7 +423,7 @@ pub fn run() {
             }
         });
     #[cfg(target_os = "android")]
-    let builder = builder.plugin(tauri_plugin_biometric::init());
+    let builder = builder.plugin(tauri_plugin_biometric::init()).plugin(tauri_plugin_barcode_scanner::init());
     builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())

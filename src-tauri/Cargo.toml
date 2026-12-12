@@ -1,6 +1,6 @@
 [package]
 name = "klepsydra"
-version = "0.12.1"
+version = "0.12.2"
 description = "Klepsydra: a private, offline Life OS"
 authors = ["JEDIAEL"]
 edition = "2021"
@@ -43,6 +43,7 @@ tauri-plugin-single-instance = "2"
 
 [target.'cfg(target_os = "android")'.dependencies]
 tauri-plugin-biometric = "2"
+tauri-plugin-barcode-scanner = "2"
 
 [profile.release]
 codegen-units = 1

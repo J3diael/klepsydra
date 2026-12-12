@@ -3,6 +3,8 @@ import { listen } from "@tauri-apps/api/event";
 import { open as openFileDialog, save as saveFileDialog } from "@tauri-apps/plugin-dialog";
 import { readTextFile, writeTextFile } from "@tauri-apps/plugin-fs";
 import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
+import qrcode from "qrcode-generator";
+import { scan, Format, checkPermissions as scanPerms, requestPermissions as scanAsk } from "@tauri-apps/plugin-barcode-scanner";
 import { isPermissionGranted, requestPermission, sendNotification, cancel as cancelNotifications, Schedule } from "@tauri-apps/plugin-notification";
 import "./style.css";
 import { version as APP_VERSION } from "../package.json";
@@ -2028,7 +2030,7 @@ function addAuth(){
 }
 
 /* ================= BREACH CHECK (Have I Been Pwned, k-anonymity) ================= */
-// Only the first 5 characters of each password's SHA-1 fingerprint leave this computer.
+// Only the first 5 characters of each password's SHA-1 fingerprint leave this device.
 async function sha1Hex(s){ return [...new Uint8Array(await crypto.subtle.digest("SHA-1", te.encode(s)))].map(b => b.toString(16).padStart(2,"0")).join("").toUpperCase(); }
 async function breachCount(pw){
   const hx = await sha1Hex(pw), prefix = hx.slice(0,5), suffix = hx.slice(5);
@@ -2039,7 +2041,7 @@ async function breachCount(pw){
 async function runBreachCheck(){
   const items = S.d.logins.filter(l => l.pw);
   if (!items.length) return toast("No saved passwords to check.");
-  if (!confirm(`Check ${items.length} password(s) against known data leaks?\n\nOnly a 5-character piece of each password's fingerprint is sent to haveibeenpwned.com. Your passwords never leave this computer.`)) return;
+  if (!confirm(`Check ${items.length} password(s) against known data leaks?\n\nOnly a 5-character piece of each password's fingerprint is sent to haveibeenpwned.com. Your passwords never leave this device.`)) return;
   const byPw = new Map(); let done = 0, failed = false;
   toast("Checking for leaks…");
   for (const l of items){
@@ -2178,12 +2180,27 @@ window.addEventListener("online", () => syncNow());
 document.addEventListener("visibilitychange", () => { if (!document.hidden) scheduleSync(500); });
 
 // ---- setup ----
+function qrSvg(text){
+  const q = qrcode(0, "M"); q.addData(text); q.make();
+  return q.createSvgTag({cellSize:4, margin:4, scalable:true});
+}
+async function scanSyncCode(into){
+  try {
+    let perm = await scanPerms(); if (perm !== "granted") perm = await scanAsk();
+    if (perm !== "granted") return toast("Klepsydra needs the camera to scan. Allow it in your phone's Settings → Apps → Klepsydra.");
+    const r = await scan({windowed:false, formats:[Format.QRCode]});
+    if (r?.content){ into.value = r.content; into.dispatchEvent(new Event("input")); toast(parseSyncCode(r.content) ? "Sync code scanned. Now type your master password." : "That QR code isn't a Klepsydra sync code."); }
+  } catch (e) { if (!/cancel/i.test(String(e?.message ?? e))) toast("Couldn't scan: " + (errText(e) || "")); }
+}
 function showSyncCode(){
   const c = syncCfg(); if (!c) return;
   openDialog(close => h("div",null,
     h("h2",null,"Your sync code"),
-    h("p",{class:"small"},"On your other device, open Klepsydra and choose \"Join from another device\". Paste this code and type your master password."),
-    h("div",{class:"card mono", style:"word-break:break-all;user-select:all;font-size:.85rem"}, syncCodeOf(c)),
+    h("p",{class:"small"},"On your other device, open Klepsydra and choose \"Join from another device\". Scan this QR code (or paste the code), then type your master password."),
+    h("div",{class:"qr", "aria-label":"Sync code as a QR code", role:"img", html:qrSvg(syncCodeOf(c))}),
+    h("p",{class:"small muted", style:"text-align:center;margin:.25rem 0 .75rem"}, "On your phone: Join from another device → Scan QR code."),
+    h("details",null, h("summary",{class:"small", style:"cursor:pointer"},"Show the code as text"),
+      h("div",{class:"card mono", style:"word-break:break-all;user-select:all;font-size:.85rem;margin-top:.5rem"}, syncCodeOf(c))),
     h("p",{class:"hint"},"Send it to yourself any way you like (for example in a chat with yourself). The code alone can't open your data: it still needs your master password. Don't post it publicly."),
     h("div",{class:"row", style:"margin-top:1rem"}, h("span",{class:"spacer"}),
       h("button",{class:"btn", type:"button", onclick:() => copy(syncCodeOf(c), "Sync code")},"Copy code"),
@@ -2258,8 +2275,9 @@ function joinFromDevice(){
         } catch (x) { if (!S.key) S.d = null; err.textContent = syncErr(x); btn.disabled = false; btn.textContent = "Join"; }
       }},
       h("h2",null,"Join from another device"),
-      h("p",{class:"small"},"On the device that already has your data, open Settings → Sync between devices → Show sync code. Paste it here."),
-      field("Sync code", code), field("Master password", pw, "The master password you use on that device."), err,
+      h("p",{class:"small"},"On the device that already has your data, open Settings → Sync between devices → Show sync code. "+(IS_ANDROID ? "Scan the QR code it shows, or paste the code." : "Paste it here.")),
+      IS_ANDROID ? h("button",{class:"btn primary", type:"button", style:"width:100%;margin-bottom:.5rem", onclick:() => scanSyncCode(code)}, "Scan QR code") : null,
+      field(IS_ANDROID ? "Or paste the sync code" : "Sync code", code), field("Master password", pw, "The master password you use on that device."), err,
       h("p",{class:"hint"}, S.key ? "Anything already on this device is merged in. From now on, this device uses the master password of the synced vault." : "This device will use the synced vault and its master password."),
       h("div",{class:"row", style:"margin-top:1rem"}, h("span",{class:"spacer"}), h("button",{class:"btn", type:"button", onclick:close},"Cancel"), btn));
   });
@@ -2304,8 +2322,10 @@ async function installUpdate(){
   try { await saveChain; await api("update_install"); }
   catch (e) { UP.busy = false; showUpdateBanner(); toast(errText(e) || "The update didn't install."); }
 }
-setTimeout(() => checkUpdates(false), 5000);
-setInterval(() => checkUpdates(false), 6 * 3600 * 1000);
+// Automatic checks can be turned off in Settings → About.
+const autoCheck = () => { if (prefs.autoUpdate !== false) checkUpdates(false); };
+setTimeout(autoCheck, 5000);
+setInterval(autoCheck, 6 * 3600 * 1000);
 
 /* ================= SETTINGS & DATA ================= */
 async function downloadBackup(){
@@ -2419,7 +2439,7 @@ function vSettings(){
       remindersSection(sec),
       claudeSection(sec),
       sec("Backup & data",
-        h("p",{class:"small", style:"margin-top:0"}, "Your data lives in one encrypted file on this computer. If the computer breaks or is lost, only a backup can bring it back. Backups are encrypted, so Google Drive or a USB stick is fine."),
+        h("p",{class:"small", style:"margin-top:0"}, "Your data lives in one encrypted file on this device. If the device breaks or is lost, only a backup can bring it back. Backups are encrypted, so Google Drive or a USB stick is fine."),
         h("p",{class:"small "+(lb ? "muted" : ""), style: lb ? "" : "color:var(--danger)"}, lb ? "Last backup: "+fmtTime(lb) : "No backup yet."),
         h("div",{class:"row"}, h("button",{class:"btn primary", type:"button", onclick:downloadBackup},"Save encrypted backup"), h("button",{class:"btn", type:"button", onclick:restoreBackup},"Restore a backup")),
         h("h3",{style:"margin-top:1.25rem"},"Passwords from other apps"),
@@ -2433,12 +2453,25 @@ function vSettings(){
           h("button",{class:"btn sm", type:"button", onclick:importKlepsydraWeb},"Import from Klepsydra web app")),
         h("p",{class:"hint"},"Chrome and Edge can export saved passwords as CSV (Settings → Passwords → Export). Import it here, then delete that file.")),
       sec("Danger zone",
-        h("p",{class:"small", style:"margin-top:0"},"Erase everything in Klepsydra on this computer and start over. Backup files you saved are not touched."),
+        h("p",{class:"small", style:"margin-top:0"},"Erase everything in Klepsydra on this device and start over. Backup files you saved are not touched."),
         h("button",{class:"btn danger", type:"button", onclick:resetVault},"Reset vault")),
       sec("About",
         h("div",{class:"brand"}, h("div",{class:"logo"},"K"), h("div",null, h("strong",null,"Klepsydra"), h("div",{class:"small muted"},"Version "+APP_VERSION+" · private Life OS"))),
         h("button",{class:"btn sm", type:"button", onclick:() => checkUpdates(true)},"Check for updates"),
-        h("p",{class:"small"}, "Everything is encrypted with AES-256-GCM in one SQLite file on this computer. Your master password and recovery code are stretched with Argon2id (64 MB, 3 passes). Klepsydra only goes online for two things: the leak check you start yourself (it sends a 5-character fingerprint piece, never a password) and sync if you turn it on (it uploads a locked copy that only your devices can open)."))));
+        h("div",{class:"row", style:"margin-top:.6rem"}, h("span",{class:"grow"},"Check for updates automatically"),
+          h("button",{class:"btn sm", type:"button", "aria-pressed":String(prefs.autoUpdate !== false), onclick:() => { prefs.autoUpdate = prefs.autoUpdate === false; savePrefs(); render(); }}, prefs.autoUpdate !== false ? "On" : "Off")),
+        privacyNote())));
+}
+// One place that says exactly what ever leaves this device.
+function privacyNote(){
+  return h("div",{class:"small", style:"margin-top:.75rem"},
+    h("p",{style:"margin:0 0 .4rem"}, "Everything is encrypted (AES-256-GCM) in one file on this device. Your master password and recovery code are stretched with Argon2id (64 MB, 3 passes)."),
+    h("p",{style:"margin:0 0 .25rem;font-weight:600"},"What leaves this device, and only then:"),
+    h("ul",{style:"margin:0;padding-left:1.1rem"},
+      h("li",null, "Update checks: asks GitHub for the newest version number. Nothing about you is sent. ", prefs.autoUpdate !== false ? "Automatic (every 6 hours), or turn that off above." : "Only when you tap Check for updates."),
+      h("li",null, "Leak check, only when you start it: a 5-character piece of each password's fingerprint goes to haveibeenpwned.com. Never a password."),
+      h("li",null, "Sync, only if you turn it on: a locked copy goes to your own sync server. Only your devices can open it.")),
+    h("p",{style:"margin:.4rem 0 0"}, "No ads, no tracking, no analytics.", IS_ANDROID ? "" : " The Claude connector, if on, only talks to Claude Desktop on this PC."));
 }
 function changeMaster(){
   openDialog(close => {
@@ -2484,7 +2517,7 @@ function resetVault(){
         close(); S.key = false; S.d = null; S.view = "dashboard";
         $("main").replaceChildren(); gate("g-create"); toast("Vault erased.");
       }},
-      h("h2",null,"Reset vault"), h("p",null,"This permanently erases every login, note, task and income record in Klepsydra on this computer. It can't be undone without a backup file."),
+      h("h2",null,"Reset vault"), h("p",null,"This permanently erases every login, note, task and income record in Klepsydra on this device. It can't be undone without a backup file."),
       field("Type RESET to confirm", inp), err,
       h("div",{class:"row", style:"margin-top:1rem"}, h("span",{class:"spacer"}), h("button",{class:"btn", type:"button", onclick:close},"Cancel"), h("button",{class:"btn danger", type:"submit"},"Erase everything")));
   });

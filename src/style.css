@@ -266,3 +266,5 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
 .undo .btn{background:var(--bg);color:var(--ink);border-color:transparent}
 .undo .iconbtn{color:var(--bg)}
 @media (max-width: 760px){ .undo{bottom:calc(4.4rem + var(--sab))} }
+.qr{background:#fff;border-radius:10px;padding:.5rem;width:min(260px,70vw);margin:0 auto}
+.qr svg{display:block;width:100%;height:auto}
